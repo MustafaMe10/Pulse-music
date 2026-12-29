@@ -421,7 +421,7 @@ fn display_text(text: &str) -> String {
 
     for (index, paragraph) in bidi.paragraphs.iter().enumerate() {
         if index > 0 {
-            visual.push('\\n');
+            visual.push('\n');
         }
         visual.push_str(&bidi.reorder_line(paragraph, paragraph.range.clone()));
     }

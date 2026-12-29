@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use eframe::egui;
 use arabic::{reshape, Direction};
 use unicode_bidi::BidiInfo;

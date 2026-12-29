@@ -610,25 +610,40 @@ impl eframe::App for PulseRemoteApp {
                 if self.library_loading { ui.spinner(); }
                 let is_track = self.item_kind == "All" || self.item_kind == "Tracks";
                 let mut clicked_item: Option<LibraryItem> = None;
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if self.library.is_empty() { ui.weak("No items to display. Check that VLC is allowed to serve audio files and that its music library is populated."); }
-                    for item in &self.library {
-                        let label = if item.artist.is_empty() { item.title.clone() } else { format!("{}  —  {}", item.title, item.artist) };
-                        let label = display_text(&label);
-                        ui.horizontal(|ui| {
-                            let response = ui.selectable_label(false, label);
-                            if response.clicked() {
-                                clicked_item = Some(item.clone());
-                            }
-                            if is_track {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.weak(format_time(item.duration));
+                if self.library.is_empty() {
+                    ui.weak("No items to display. Check that VLC is allowed to serve audio files and that its music library is populated.");
+                } else {
+                    // Only build widgets for rows currently visible in the scroll area.
+                    // Rendering the entire library every frame caused large transient allocations
+                    // while music was playing and the UI kept repainting.
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(
+                        ui,
+                        28.0,
+                        self.library.len(),
+                        |ui, row_range| {
+                            for index in row_range {
+                                let item = &self.library[index];
+                                let label = if item.artist.is_empty() {
+                                    item.title.as_str().to_owned()
+                                } else {
+                                    format!("{}  —  {}", item.title, item.artist)
+                                };
+                                let label = display_text(&label);
+                                ui.horizontal(|ui| {
+                                    let response = ui.selectable_label(false, label);
+                                    if response.clicked() {
+                                        clicked_item = Some(item.clone());
+                                    }
+                                    if is_track {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.weak(format_time(item.duration));
+                                        });
+                                    }
                                 });
                             }
-                        });
-                        ui.separator();
-                    }
-                });
+                        },
+                    );
+                }
                 if let Some(item) = clicked_item {
                     if is_track { self.play_track(&item); } else { self.open_library_item(&item); }
                 }

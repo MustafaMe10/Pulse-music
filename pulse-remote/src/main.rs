@@ -32,7 +32,7 @@ impl PulseRemoteApp {
                     for adapter in adapters {
                         let interface = adapter.friendly_name().to_owned();
                         for gateway in adapter.gateways() {
-                            if !matches!(gateway, IpAddr::V4(_)) {
+                            if !matches!(*gateway, IpAddr::V4(_)) {
                                 continue;
                             }
 

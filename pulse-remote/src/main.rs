@@ -22,10 +22,6 @@ struct LibraryItem {
     #[serde(default)] title: String,
     #[serde(default)] artist: String,
     #[serde(default)] duration: i64,
-    #[serde(default)] artwork_url: String,
-    #[serde(default)] playing: bool,
-    #[serde(default)] path: String,
-    #[serde(default)] favorite: bool,
 }
 
 #[derive(Default)]

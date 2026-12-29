@@ -217,10 +217,7 @@ impl eframe::App for PulseRemoteApp {
             ui.horizontal(|ui| {
                 ui.heading("Pulse Remote");
                 ui.separator();
-                ui.label("Native Rust · Windows 10");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("No WebView2");
-                });
+                ui.label("Native Rust");
             });
         });
 

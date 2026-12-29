@@ -1,0 +1,43 @@
+name: Pulse Remote (Windows)
+
+on:
+  push:
+    paths:
+      - "pulse-remote/**"
+      - ".github/workflows/pulse-remote-windows.yml"
+  pull_request:
+    paths:
+      - "pulse-remote/**"
+      - ".github/workflows/pulse-remote-windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: pulse-remote
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pulse-remote
+
+      - name: Check
+        run: cargo check
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulse-remote-windows-x64
+          path: pulse-remote/target/release/pulse-remote.exe
+          if-no-files-found: error

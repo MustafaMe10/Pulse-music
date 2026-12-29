@@ -1,4 +1,5 @@
 use eframe::egui;
+use arabic::{reshape, Direction};
 use reqwest::blocking::{Client, Response};
 use serde::Deserialize;
 use serde_json::Value;
@@ -372,6 +373,23 @@ fn format_time(ms: i64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+// egui's basic layout does not perform Arabic contextual shaping or bidi.
+// Shape display strings only; keep the original VLC values for IDs and requests.
+fn display_text(text: &str) -> String {
+    if text.chars().any(is_arabic_char) {
+        reshape(text, Direction::RightToLeft)
+    } else {
+        text.to_owned()
+    }
+}
+
+fn is_arabic_char(ch: char) -> bool {
+    matches!(ch as u32,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF |
+        0xFB50..=0xFDFF | 0xFE70..=0xFEFF
+    )
+}
+
 impl eframe::App for PulseRemoteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(egui::Visuals::dark());
@@ -444,8 +462,10 @@ impl eframe::App for PulseRemoteApp {
                 ui.heading("Now Playing");
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.strong(if self.now_title.is_empty() { "Nothing playing" } else { &self.now_title });
-                        ui.weak(&self.now_artist);
+                        let title = display_text(if self.now_title.is_empty() { "Nothing playing" } else { &self.now_title });
+                        let artist = display_text(&self.now_artist);
+                        ui.strong(&title);
+                        ui.weak(&artist);
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Refresh").clicked() { self.refresh_now_playing(); }
@@ -474,6 +494,7 @@ impl eframe::App for PulseRemoteApp {
                     for item in items {
                         let is_track = self.item_kind == "All" || self.item_kind == "Tracks";
                         let label = if item.artist.is_empty() { item.title.clone() } else { format!("{}  —  {}", item.title, item.artist) };
+                        let label = display_text(&label);
                         ui.horizontal(|ui| {
                             let response = ui.selectable_label(false, label);
                             if response.clicked() {
@@ -490,7 +511,8 @@ impl eframe::App for PulseRemoteApp {
                 });
             }
             ui.add_space(8.0);
-            ui.label(&self.status);
+            let status = display_text(&self.status);
+            ui.label(&status);
             ui.weak("Music is read directly from VLC over your local connection.");
         });
     }

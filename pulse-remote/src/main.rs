@@ -1,15 +1,26 @@
 use eframe::egui;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
+use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
-struct DeviceCandidate {
-    interface: String,
-    address: IpAddr,
-    port: u16,
+struct DeviceCandidate { interface: String, address: IpAddr, port: u16 }
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct LibraryItem {
+    id: i64,
+    #[serde(default)] title: String,
+    #[serde(default)] artist: String,
+    #[serde(default)] duration: i64,
+    #[serde(default)] artwork_url: String,
+    #[serde(default)] playing: bool,
+    #[serde(default)] path: String,
+    #[serde(default)] favorite: bool,
 }
 
 #[derive(Default)]
@@ -25,56 +36,49 @@ struct PulseRemoteApp {
     otp_code: String,
     trusted: bool,
     authenticated: bool,
+    library: Vec<LibraryItem>,
+    filter: String,
+    item_kind: String,
+    now_title: String,
+    now_artist: String,
+    now_playing: bool,
+    position_ms: i64,
+    duration_ms: i64,
+    current_id: Option<i64>,
+    library_loading: bool,
 }
 
 impl PulseRemoteApp {
+    fn base_url(&self) -> String { self.manual_address.trim().trim_end_matches('/').to_owned() }
+
     fn scan_devices(&mut self) {
         self.scanning = true;
         self.status = "Scanning USB/network gateways for VLC HTTPS…".to_owned();
         self.candidates.clear();
         self.selected = None;
-
         #[cfg(windows)]
         {
             match ipconfig::get_adapters() {
-                Ok(adapters) => {
-                    for adapter in adapters {
-                        let interface = adapter.friendly_name().to_owned();
-                        for gateway in adapter.gateways() {
-                            if !matches!(*gateway, IpAddr::V4(_)) {
-                                continue;
-                            }
-                            // VLC's Android Remote Access server uses 8080 and 8443
-                            // as preferred ports and increments when either is occupied.
-                            for port in 8443_u16..=8453 {
-                                let socket = SocketAddr::new(*gateway, port);
-                                if TcpStream::connect_timeout(&socket, Duration::from_millis(180)).is_ok() {
-                                    self.candidates.push(DeviceCandidate {
-                                        interface: interface.clone(),
-                                        address: *gateway,
-                                        port,
-                                    });
-                                    break;
-                                }
+                Ok(adapters) => for adapter in adapters {
+                    let interface = adapter.friendly_name().to_owned();
+                    for gateway in adapter.gateways() {
+                        if !matches!(*gateway, IpAddr::V4(_)) { continue; }
+                        for port in 8443_u16..=8453 {
+                            let socket = SocketAddr::new(*gateway, port);
+                            if TcpStream::connect_timeout(&socket, Duration::from_millis(180)).is_ok() {
+                                self.candidates.push(DeviceCandidate { interface: interface.clone(), address: *gateway, port });
+                                break;
                             }
                         }
                     }
-                }
-                Err(error) => {
-                    self.status = format!("Could not inspect Windows network adapters: {error}");
-                    self.scanning = false;
-                    return;
-                }
+                },
+                Err(error) => { self.status = format!("Could not inspect Windows network adapters: {error}"); self.scanning = false; return; }
             }
         }
-
         #[cfg(not(windows))]
-        {
-            self.status = "Pulse Remote currently targets Windows 10 x64.".to_owned();
-        }
-
+        { self.status = "Pulse Remote currently targets Windows 10 x64.".to_owned(); }
         if self.candidates.is_empty() {
-            self.status = "No VLC HTTPS endpoint found. Enable USB tethering and VLC Remote Access.".to_owned();
+            self.status = "No VLC HTTPS endpoint found. Enable USB tethering and VLC Remote Access.".into();
         } else {
             self.status = format!("Found {} possible HTTPS endpoint(s). Select one, then connect.", self.candidates.len());
         }
@@ -82,71 +86,63 @@ impl PulseRemoteApp {
     }
 
     fn connect_for_certificate(&mut self) {
-        let address = self.manual_address.trim().trim_end_matches('/');
+        let address = self.base_url();
         if !address.starts_with("https://") {
             self.status = "Use the VLC HTTPS address (https://…). Authentication is not sent over HTTP.".into();
             return;
         }
         let client = match Client::builder()
-            // VLC for Android uses a locally generated self-signed certificate.
-            // No OTP is sent until its SHA-256 fingerprint is displayed for approval.
             .danger_accept_invalid_certs(true)
             .tls_info(true)
             .cookie_store(true)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-        {
+            .timeout(Duration::from_secs(8))
+            .build() {
             Ok(client) => client,
-            Err(error) => {
-                self.status = format!("Could not create HTTPS client: {error}");
-                return;
-            }
+            Err(error) => { self.status = format!("Could not create HTTPS client: {error}"); return; }
         };
-
         match client.get(format!("{address}/secure-url")).send() {
             Ok(response) => {
                 let Some(fingerprint) = certificate_fingerprint(&response) else {
-                    self.status = "Could not read the server certificate fingerprint; refusing to continue.".into();
-                    return;
+                    self.status = "Could not read the server certificate fingerprint; refusing to continue.".into(); return;
                 };
-                if !response.status().is_success() {
-                    self.status = format!("VLC HTTPS endpoint replied with {}.", response.status());
-                    return;
-                }
+                if !response.status().is_success() { self.status = format!("VLC HTTPS endpoint replied with {}.", response.status()); return; }
                 self.client = Some(client);
                 self.fingerprint = Some(fingerprint);
                 self.challenge = None;
                 self.trusted = false;
                 self.authenticated = false;
+                self.library.clear();
                 self.status = "Review the certificate fingerprint. Only trust it if this is your phone.".into();
             }
             Err(error) => self.status = format!("HTTPS connection failed: {error}"),
         }
     }
 
+    fn response_matches_pin(&self, response: &Response) -> bool {
+        match (&self.fingerprint, certificate_fingerprint(response)) {
+            (Some(expected), Some(actual)) => expected == &actual,
+            _ => false,
+        }
+    }
+
     fn request_login_code(&mut self) {
         let Some(client) = self.client.clone() else { return };
-        let address = self.manual_address.trim().trim_end_matches('/').to_owned();
-        match client.post(format!("{address}/code")).send() {
+        match client.post(format!("{}/code", self.base_url())).send() {
             Ok(response) => {
                 if !self.response_matches_pin(&response) {
                     self.status = "The phone's certificate changed. Connection stopped; verify the device again.".into();
-                    self.client = None;
-                    self.trusted = false;
-                    return;
+                    self.client = None; self.trusted = false; return;
                 }
                 if response.status().is_success() {
                     match response.text() {
                         Ok(challenge) if !challenge.trim().is_empty() => {
                             self.challenge = Some(challenge.trim().to_owned());
-                            self.status = "A six-digit login code was requested. Check VLC on your phone; the code expires after 60 seconds.".into();
+                            self.status = "Login code requested. Check VLC on your phone; it expires after 60 seconds.".into();
                         }
                         _ => self.status = "VLC returned an empty login challenge.".into(),
                     }
-                } else {
-                    self.status = format!("VLC refused the code request: {}. Check that Remote Access is enabled and HTTPS is used.", response.status());
-                }
+                } else { self.status = format!("VLC refused the code request: {}.", response.status()); }
             }
             Err(error) => self.status = format!("Could not request login code: {error}"),
         }
@@ -154,50 +150,177 @@ impl PulseRemoteApp {
 
     fn verify_login_code(&mut self) {
         let (Some(client), Some(challenge)) = (self.client.clone(), self.challenge.clone()) else { return };
-        let address = self.manual_address.trim().trim_end_matches('/').to_owned();
         let mut hasher = Sha256::new();
         hasher.update(format!("{}{}", self.otp_code.trim(), challenge).as_bytes());
         let digest = hasher.finalize();
         let mut hashed_code = String::with_capacity(64);
-        for byte in digest {
-            let _ = write!(&mut hashed_code, "{byte:02x}");
-        }
-
-        match client.post(format!("{address}/verify-code")).form(&[("code", hashed_code)]).send() {
+        for byte in digest { let _ = write!(&mut hashed_code, "{byte:02x}"); }
+        match client.post(format!("{}/verify-code", self.base_url())).form(&[("code", hashed_code)]).send() {
             Ok(response) => {
                 if !self.response_matches_pin(&response) {
                     self.status = "The phone's certificate changed during verification. Login stopped.".into();
-                    self.client = None;
-                    self.trusted = false;
-                    return;
+                    self.client = None; self.trusted = false; return;
                 }
-                let login_redirect = response.status().is_redirection()
+                let accepted = response.status().is_redirection()
                     && response.headers().get(reqwest::header::LOCATION)
-                        .and_then(|value| value.to_str().ok())
-                        .map(|value| value == "/" || value.ends_with("/"))
-                        .unwrap_or(false);
-                if login_redirect {
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v == "/" || v.ends_with("/")).unwrap_or(false);
+                if accepted {
                     self.authenticated = true;
                     self.challenge = None;
                     self.otp_code.clear();
-                    self.status = "VLC login accepted. Session cookie is stored for this app session.".into();
+                    self.status = "Connected. Loading your VLC music library…".into();
+                    self.load_library("All");
+                    self.refresh_now_playing();
                 } else {
-                    self.status = format!("VLC did not confirm the login (HTTP {}). The code may be wrong or expired; request a new one.", response.status());
+                    self.status = format!("VLC did not confirm login (HTTP {}). The code may be wrong or expired.", response.status());
                 }
             }
             Err(error) => self.status = format!("Login verification failed: {error}"),
         }
     }
 
-    fn response_matches_pin(&self, response: &reqwest::blocking::Response) -> bool {
-        match (&self.fingerprint, certificate_fingerprint(response)) {
-            (Some(expected), Some(actual)) => expected == &actual,
-            _ => false,
+    fn get_json(&self, path: &str) -> Result<Value, String> {
+        let client = self.client.as_ref().ok_or("Not connected")?;
+        let response = client.get(format!("{}{}", self.base_url(), path)).send().map_err(|e| e.to_string())?;
+        if !self.response_matches_pin(&response) { return Err("Phone certificate changed; request stopped.".into()); }
+        if !response.status().is_success() { return Err(format!("VLC returned HTTP {}", response.status())); }
+        response.json::<Value>().map_err(|e| format!("Invalid VLC response: {e}"))
+    }
+
+    fn load_library(&mut self, filter: &str) {
+        if !self.authenticated { return; }
+        self.library_loading = true;
+        self.filter = filter.to_owned();
+        self.item_kind = filter.to_owned();
+        let endpoint = match filter {
+            "Artists" => "/artist-list",
+            "Albums" => "/album-list",
+            "Genres" => "/genre-list",
+            _ => "/track-list",
+        };
+        match self.get_json(endpoint) {
+            Ok(value) => match serde_json::from_value::<Vec<LibraryItem>>(value) {
+                Ok(items) => {
+                    self.library = items;
+                    self.status = format!("Loaded {} item(s) from VLC.", self.library.len());
+                }
+                Err(error) => self.status = format!("Could not read VLC library list: {error}"),
+            },
+            Err(error) => self.status = format!("Could not load music library: {error}"),
+        }
+        self.library_loading = false;
+    }
+
+    fn open_library_item(&mut self, item: &LibraryItem) {
+        match self.item_kind.as_str() {
+            "Artists" => {
+                match self.get_json(&format!("/artist?id={}", item.id)) {
+                    Ok(value) => {
+                        if let Some(albums) = value.get("albums").and_then(Value::as_array) {
+                            self.library = serde_json::from_value(Value::Array(albums.clone())).unwrap_or_default();
+                            self.item_kind = "Artist Albums".into();
+                            self.status = format!("Albums by {}. Select an album to view its tracks.", item.title);
+                        } else { self.status = "VLC returned no albums for this artist.".into(); }
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            "Albums" | "Artist Albums" => {
+                match self.get_json(&format!("/album?id={}", item.id)) {
+                    Ok(value) => {
+                        self.library = value.get("tracks").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+                        self.item_kind = "Tracks".into();
+                        self.status = format!("Tracks in {}.", item.title);
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            "Genres" => {
+                match self.get_json(&format!("/genre?id={}", item.id)) {
+                    Ok(value) => {
+                        self.library = value.get("tracks").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+                        self.item_kind = "Tracks".into();
+                        self.status = format!("Tracks in {}.", item.title);
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            _ => self.play_track(item),
+        }
+    }
+
+    fn play_track(&mut self, item: &LibraryItem) {
+        let Some(client) = self.client.clone() else { return };
+        match client.get(format!("{}/play", self.base_url()))
+            .query(&[("id", item.id.to_string()), ("audio", "true".to_owned())]).send() {
+            Ok(response) => {
+                if !self.response_matches_pin(&response) { self.status = "Phone certificate changed.".into(); return; }
+                if response.status().is_success() {
+                    self.current_id = Some(item.id);
+                    self.now_title = item.title.clone();
+                    self.now_artist = item.artist.clone();
+                    self.now_playing = true;
+                    self.position_ms = 0;
+                    self.duration_ms = item.duration;
+                    self.status = format!("Playing {}.", item.title);
+                    self.refresh_now_playing();
+                } else { self.status = format!("VLC could not play this item (HTTP {}).", response.status()); }
+            }
+            Err(error) => self.status = format!("Playback request failed: {error}"),
+        }
+    }
+
+    fn playback_event(&mut self, message: &str, id: Option<i64>) -> bool {
+        let Some(client) = self.client.clone() else { return false };
+        let mut request = client.get(format!("{}/playback-event", self.base_url())).query(&[("message", message)]);
+        if let Some(value) = id { request = request.query(&[("id", value.to_string())]); }
+        match request.send() {
+            Ok(response) => {
+                if !self.response_matches_pin(&response) { self.status = "Phone certificate changed.".into(); return false; }
+                if response.status().is_success() { true } else { self.status = format!("VLC rejected control command (HTTP {}).", response.status()); false }
+            }
+            Err(error) => { self.status = format!("Control request failed: {error}"); false }
+        }
+    }
+
+    fn toggle_play_pause(&mut self) {
+        if self.playback_event(if self.now_playing { "pause" } else { "play" }, None) {
+            self.now_playing = !self.now_playing;
+            self.status = if self.now_playing { "Playback resumed.".into() } else { "Playback paused.".into() };
+        }
+    }
+
+    fn seek_by(&mut self, delta: i64) {
+        if self.current_id.is_none() { self.status = "Play a song first.".into(); return; }
+        let target = (self.position_ms + delta).max(0);
+        let target = if self.duration_ms > 0 { target.min(self.duration_ms) } else { target };
+        if self.playback_event("set-progress", Some(target)) {
+            self.position_ms = target;
+            self.status = if delta > 0 { "Skipped forward 5 seconds.".into() } else { "Skipped back 5 seconds.".into() };
+        }
+    }
+
+    fn refresh_now_playing(&mut self) {
+        match self.get_json("/longpolling") {
+            Ok(value) => if let Some(messages) = value.as_array() {
+                for message in messages {
+                    if message.get("type").and_then(Value::as_str) == Some("now-playing") {
+                        self.now_title = message.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+                        self.now_artist = message.get("artist").and_then(Value::as_str).unwrap_or("").to_owned();
+                        self.now_playing = message.get("playing").and_then(Value::as_bool).unwrap_or(false);
+                        self.position_ms = message.get("progress").and_then(Value::as_i64).unwrap_or(0);
+                        self.duration_ms = message.get("duration").and_then(Value::as_i64).unwrap_or(0);
+                        self.current_id = message.get("id").and_then(Value::as_i64);
+                    }
+                }
+            },
+            Err(error) => self.status = format!("Connected, but couldn't refresh playback state: {error}"),
         }
     }
 }
 
-fn certificate_fingerprint(response: &reqwest::blocking::Response) -> Option<String> {
+fn certificate_fingerprint(response: &Response) -> Option<String> {
     let info = response.extensions().get::<reqwest::tls::TlsInfo>()?;
     let certificate = info.peer_certificate()?;
     let digest = Sha256::digest(certificate);
@@ -209,102 +332,124 @@ fn certificate_fingerprint(response: &reqwest::blocking::Response) -> Option<Str
     Some(output)
 }
 
+fn format_time(ms: i64) -> String {
+    let seconds = (ms.max(0) / 1000) as u64;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 impl eframe::App for PulseRemoteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(egui::Visuals::dark());
-
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Pulse Remote");
-                ui.separator();
-                ui.label("Native Rust");
-            });
+            ui.horizontal(|ui| { ui.heading("Pulse Remote"); ui.separator(); ui.label("Native Rust"); });
         });
-
-        egui::SidePanel::left("devices").resizable(false).default_width(245.0).show(ctx, |ui| {
+        egui::SidePanel::left("devices").resizable(false).default_width(225.0).show(ctx, |ui| {
             ui.heading("Devices");
+            if ui.button("↻  Scan for devices").clicked() && !self.scanning { self.scan_devices(); }
             ui.add_space(8.0);
-            if ui.button("↻  Scan for devices").clicked() && !self.scanning {
-                self.scan_devices();
-            }
-            ui.add_space(12.0);
-            if self.candidates.is_empty() {
-                ui.weak("No HTTPS device found yet.");
-            } else {
-                for (index, device) in self.candidates.iter().enumerate() {
-                    let label = format!("{}\n{}:{}", device.interface, device.address, device.port);
-                    if ui.selectable_label(self.selected == Some(index), label).clicked() {
-                        self.selected = Some(index);
-                        self.manual_address = format!("https://{}:{}", device.address, device.port);
-                    }
+            for (index, device) in self.candidates.iter().enumerate() {
+                let label = format!("{}\n{}:{}", device.interface, device.address, device.port);
+                if ui.selectable_label(self.selected == Some(index), label).clicked() {
+                    self.selected = Some(index);
+                    self.manual_address = format!("https://{}:{}", device.address, device.port);
                 }
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.separator();
-                ui.label("Only local adapter gateways are scanned.");
+                ui.weak("USB tethering or the same local network is supported.");
             });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(8.0);
             ui.heading("Connect to your phone");
-            ui.label("Enable Remote Access in VLC for Android, then scan the USB-tethered network.");
-            ui.add_space(16.0);
+            ui.label("Enable Remote Access in VLC for Android.");
             ui.group(|ui| {
                 ui.label("VLC HTTPS address");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.manual_address)
-                        .hint_text("https://192.168.x.x:8443").desired_width(340.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.manual_address).hint_text("https://192.168.x.x:8443").desired_width(300.0));
                     if ui.button("Check").clicked() { self.connect_for_certificate(); }
                 });
                 if let Some(fingerprint) = &self.fingerprint {
-                    ui.add_space(8.0);
-                    ui.label("Phone certificate SHA-256 fingerprint:");
+                    ui.label("Phone certificate SHA-256:");
                     ui.monospace(fingerprint);
                     if !self.trusted {
-                        ui.colored_label(egui::Color32::YELLOW, "Compare/confirm this is your phone before requesting a login code.");
+                        ui.colored_label(egui::Color32::YELLOW, "Only approve this if it is your phone.");
                         if ui.button("I trust this phone — request login code").clicked() {
-                            self.trusted = true;
-                            self.request_login_code();
+                            self.trusted = true; self.request_login_code();
                         }
                     }
                 }
                 if self.challenge.is_some() && !self.authenticated {
-                    ui.separator();
-                    ui.label("Enter the six-digit code shown by VLC on your phone:");
+                    ui.label("Enter the six-digit code shown in VLC:");
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.otp_code).desired_width(140.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.otp_code).desired_width(130.0));
                         if ui.button("Verify code").clicked() { self.verify_login_code(); }
-                        if ui.button("Request new code").clicked() { self.request_login_code(); }
+                        if ui.button("New code").clicked() { self.request_login_code(); }
                     });
                 }
-                if self.authenticated {
-                    ui.colored_label(egui::Color32::LIGHT_GREEN, "Authenticated with VLC");
-                }
+                if self.authenticated { ui.colored_label(egui::Color32::LIGHT_GREEN, "Connected to VLC"); }
             });
 
-            ui.add_space(18.0);
-            ui.heading("Music");
-            ui.weak("Library browsing, filters and playback controls are the next implementation stage; they are not connected yet.");
-            ui.add_space(18.0);
-            ui.horizontal_wrapped(|ui| {
-                for filter in ["All", "Artists", "Albums", "Genres", "Favorites"] {
-                    ui.add_enabled(false, egui::Button::new(filter));
-                }
-            });
-            ui.add_space(24.0);
-            ui.separator();
+            if self.authenticated {
+                ui.add_space(12.0);
+                ui.heading("Now Playing");
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.strong(if self.now_title.is_empty() { "Nothing playing" } else { &self.now_title });
+                        ui.weak(&self.now_artist);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Refresh").clicked() { self.refresh_now_playing(); }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("⏪ 5 sec").clicked() { self.seek_by(-5000); }
+                    if ui.button(if self.now_playing { "⏸ Pause" } else { "▶ Play" }).clicked() { self.toggle_play_pause(); }
+                    if ui.button("5 sec ⏩").clicked() { self.seek_by(5000); }
+                    ui.label(format!("{} / {}", format_time(self.position_ms), format_time(self.duration_ms)));
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.heading("Music Library");
+                ui.horizontal_wrapped(|ui| {
+                    for filter in ["All", "Artists", "Albums", "Genres"] {
+                        if ui.selectable_label(self.filter == filter, filter).clicked() { self.load_library(filter); }
+                    }
+                    if self.item_kind != self.filter && ui.button("← Back to category").clicked() { self.load_library(&self.filter.clone()); }
+                    if ui.button("Reload").clicked() { self.load_library(&self.filter.clone()); }
+                });
+                if self.library_loading { ui.spinner(); }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if self.library.is_empty() { ui.weak("No items to display. Check that VLC is allowed to serve audio files and that its music library is populated."); }
+                    let items = self.library.clone();
+                    for item in items {
+                        let is_track = self.item_kind == "All" || self.item_kind == "Tracks";
+                        let label = if item.artist.is_empty() { item.title.clone() } else { format!("{}  —  {}", item.title, item.artist) };
+                        ui.horizontal(|ui| {
+                            let response = ui.selectable_label(false, label);
+                            if response.clicked() {
+                                if is_track { self.play_track(&item); } else { self.open_library_item(&item); }
+                            }
+                            if is_track {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.weak(format_time(item.duration));
+                                });
+                            }
+                        });
+                        ui.separator();
+                    }
+                });
+            }
+            ui.add_space(8.0);
             ui.label(&self.status);
-            ui.weak("Local-only runtime design. The first Rust build still downloads dependencies.");
+            ui.weak("Music is read directly from VLC over your local connection.");
         });
     }
 }
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 620.0])
-            .with_min_inner_size([720.0, 480.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 720.0]).with_min_inner_size([760.0, 540.0]),
         ..Default::default()
     };
     eframe::run_native("Pulse Remote", options, Box::new(|_cc| Ok(Box::<PulseRemoteApp>::default())))

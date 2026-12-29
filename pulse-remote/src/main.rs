@@ -41,6 +41,7 @@ struct PulseRemoteApp {
     library: Vec<LibraryItem>,
     filter: String,
     item_kind: String,
+    sort_ascending: bool,
     now_title: String,
     now_artist: String,
     now_playing: bool,
@@ -302,8 +303,9 @@ impl PulseRemoteApp {
         if self.current_id.is_none() { self.status = "Play a song first.".into(); return; }
         let target = (self.position_ms + delta).max(0);
         let target = if self.duration_ms > 0 { target.min(self.duration_ms) } else { target };
-        // VLC reads seek position from longValue, not id.
-        if self.playback_event("set-progress", None, Some(target)) {
+        // VLC's SET_PROGRESS handler reads the target from the integer id field.
+        // It ignores longValue for this command.
+        if self.playback_event("set-progress", Some(target.min(i32::MAX as i64)), None) {
             self.position_ms = target;
             self.last_tick = Some(Instant::now());
             self.status = if delta > 0 { "Skipped forward 5 seconds.".into() } else { "Skipped back 5 seconds.".into() };
@@ -317,8 +319,9 @@ impl PulseRemoteApp {
                     self.now_title = message.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
                     self.now_artist = message.get("artist").and_then(Value::as_str).unwrap_or("").to_owned();
                     self.now_playing = message.get("playing").and_then(Value::as_bool).unwrap_or(false);
-                    self.position_ms = message.get("progress").and_then(Value::as_i64).unwrap_or(self.position_ms);
-                    self.duration_ms = message.get("duration").and_then(Value::as_i64).unwrap_or(self.duration_ms);
+                    // VLC NowPlaying serializes service.getTime() as time and service.length as length.
+                    self.position_ms = message.get("time").and_then(Value::as_i64).unwrap_or(self.position_ms);
+                    self.duration_ms = message.get("length").and_then(Value::as_i64).unwrap_or(self.duration_ms);
                     self.current_id = message.get("id").and_then(Value::as_i64);
                     self.last_tick = Some(Instant::now());
                 }
@@ -366,6 +369,32 @@ fn certificate_fingerprint(response: &Response) -> Option<String> {
         let _ = write!(&mut output, "{byte:02X}");
     }
     Some(output)
+}
+
+
+fn compare_titles(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_key: Vec<u32> = left.chars().map(sort_weight).collect();
+    let right_key: Vec<u32> = right.chars().map(sort_weight).collect();
+    left_key.cmp(&right_key)
+}
+
+// Arabic letters use their alphabetic sequence, not Unicode codepoint order.
+fn sort_weight(ch: char) -> u32 {
+    let c = ch.to_lowercase().next().unwrap_or(ch);
+    let arabic = match c {
+        'ء' => Some(1), 'آ' | 'أ' | 'إ' | 'ا' => Some(2),
+        'ب' => Some(3), 'ة' | 'ت' => Some(4), 'ث' => Some(5),
+        'ج' => Some(6), 'ح' => Some(7), 'خ' => Some(8),
+        'د' => Some(9), 'ذ' => Some(10), 'ر' => Some(11),
+        'ز' => Some(12), 'س' => Some(13), 'ش' => Some(14),
+        'ص' => Some(15), 'ض' => Some(16), 'ط' => Some(17),
+        'ظ' => Some(18), 'ع' => Some(19), 'غ' => Some(20),
+        'ف' => Some(21), 'ق' => Some(22), 'ك' => Some(23),
+        'ل' => Some(24), 'م' => Some(25), 'ن' => Some(26),
+        'ه' => Some(27), 'و' | 'ؤ' => Some(28), 'ي' | 'ى' | 'ئ' => Some(29),
+        _ => None,
+    };
+    if let Some(rank) = arabic { 0x110000 + rank } else { c as u32 }
 }
 
 fn format_time(ms: i64) -> String {
@@ -487,10 +516,23 @@ impl eframe::App for PulseRemoteApp {
                     if self.item_kind != self.filter && ui.button("← Back to category").clicked() { self.load_library(&self.filter.clone()); }
                     if ui.button("Reload").clicked() { self.load_library(&self.filter.clone()); }
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Sort:");
+                    if ui.selectable_label(self.sort_ascending, "A–Z").clicked() {
+                        self.sort_ascending = true;
+                    }
+                    if ui.selectable_label(!self.sort_ascending, "Z–A").clicked() {
+                        self.sort_ascending = false;
+                    }
+                });
                 if self.library_loading { ui.spinner(); }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if self.library.is_empty() { ui.weak("No items to display. Check that VLC is allowed to serve audio files and that its music library is populated."); }
-                    let items = self.library.clone();
+                    let mut items = self.library.clone();
+                    items.sort_by(|a, b| {
+                        let order = compare_titles(&a.title, &b.title);
+                        if self.sort_ascending { order } else { order.reverse() }
+                    });
                     for item in items {
                         let is_track = self.item_kind == "All" || self.item_kind == "Tracks";
                         let label = if item.artist.is_empty() { item.title.clone() } else { format!("{}  —  {}", item.title, item.artist) };

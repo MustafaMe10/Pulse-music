@@ -197,6 +197,14 @@ impl PulseRemoteApp {
         response.json::<Value>().map_err(|e| format!("Invalid VLC response: {e}"))
     }
 
+    fn sort_library(&mut self) {
+        let descending = self.sort_descending;
+        self.library.sort_by(|a, b| {
+            let order = compare_titles(&a.title, &b.title);
+            if descending { order.reverse() } else { order }
+        });
+    }
+
     fn load_library(&mut self, filter: &str) {
         if !self.authenticated { return; }
         self.library_loading = true;
@@ -212,6 +220,7 @@ impl PulseRemoteApp {
             Ok(value) => match serde_json::from_value::<Vec<LibraryItem>>(value) {
                 Ok(items) => {
                     self.library = items;
+                    self.sort_library();
                     self.status = format!("Loaded {} item(s) from VLC.", self.library.len());
                 }
                 Err(error) => self.status = format!("Could not read VLC library list: {error}"),
@@ -228,6 +237,7 @@ impl PulseRemoteApp {
                     Ok(value) => {
                         if let Some(albums) = value.get("albums").and_then(Value::as_array) {
                             self.library = serde_json::from_value(Value::Array(albums.clone())).unwrap_or_default();
+                            self.sort_library();
                             self.item_kind = "Artist Albums".into();
                             self.status = format!("Albums by {}. Select an album to view its tracks.", item.title);
                         } else { self.status = "VLC returned no albums for this artist.".into(); }
@@ -239,6 +249,7 @@ impl PulseRemoteApp {
                 match self.get_json(&format!("/album?id={}", item.id)) {
                     Ok(value) => {
                         self.library = value.get("tracks").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+                        self.sort_library();
                         self.item_kind = "Tracks".into();
                         self.status = format!("Tracks in {}.", item.title);
                     }
@@ -589,27 +600,25 @@ impl eframe::App for PulseRemoteApp {
                     ui.label("Sort:");
                     if ui.selectable_label(!self.sort_descending, "A–Z").clicked() {
                         self.sort_descending = false;
+                        self.sort_library();
                     }
                     if ui.selectable_label(self.sort_descending, "Z–A").clicked() {
                         self.sort_descending = true;
+                        self.sort_library();
                     }
                 });
                 if self.library_loading { ui.spinner(); }
+                let is_track = self.item_kind == "All" || self.item_kind == "Tracks";
+                let mut clicked_item: Option<LibraryItem> = None;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if self.library.is_empty() { ui.weak("No items to display. Check that VLC is allowed to serve audio files and that its music library is populated."); }
-                    let mut items = self.library.clone();
-                    items.sort_by(|a, b| {
-                        let order = compare_titles(&a.title, &b.title);
-                        if self.sort_descending { order.reverse() } else { order }
-                    });
-                    for item in items {
-                        let is_track = self.item_kind == "All" || self.item_kind == "Tracks";
+                    for item in &self.library {
                         let label = if item.artist.is_empty() { item.title.clone() } else { format!("{}  —  {}", item.title, item.artist) };
                         let label = display_text(&label);
                         ui.horizontal(|ui| {
                             let response = ui.selectable_label(false, label);
                             if response.clicked() {
-                                if is_track { self.play_track(&item); } else { self.open_library_item(&item); }
+                                clicked_item = Some(item.clone());
                             }
                             if is_track {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -620,6 +629,9 @@ impl eframe::App for PulseRemoteApp {
                         ui.separator();
                     }
                 });
+                if let Some(item) = clicked_item {
+                    if is_track { self.play_track(&item); } else { self.open_library_item(&item); }
+                }
             }
             ui.add_space(8.0);
             let status = display_text(&self.status);

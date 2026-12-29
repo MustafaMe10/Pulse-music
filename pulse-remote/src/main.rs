@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
-use std::sync::Arc;
+use std::sync::{mpsc::Receiver, Arc};
 
 #[derive(Clone, Debug)]
 struct DeviceCandidate { interface: String, address: IpAddr, port: u16 }
@@ -48,6 +48,7 @@ struct PulseRemoteApp {
     current_id: Option<i64>,
     library_loading: bool,
     last_tick: Option<Instant>,
+    poll_rx: Option<Receiver<Value>>,
 }
 
 impl PulseRemoteApp {
@@ -169,6 +170,7 @@ impl PulseRemoteApp {
                     .map(|v| v == "/" || v.ends_with("/")).unwrap_or(false);
                 if accepted {
                     self.authenticated = true;
+                    self.start_playback_polling();
                     self.challenge = None;
                     self.otp_code.clear();
                     self.status = "Connected. Loading your VLC music library…".into();
@@ -307,21 +309,47 @@ impl PulseRemoteApp {
         }
     }
 
-    fn refresh_now_playing(&mut self) {
-        match self.get_json("/longpolling") {
-            Ok(value) => if let Some(messages) = value.as_array() {
-                for message in messages {
-                    if message.get("type").and_then(Value::as_str) == Some("now-playing") {
-                        self.now_title = message.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
-                        self.now_artist = message.get("artist").and_then(Value::as_str).unwrap_or("").to_owned();
-                        self.now_playing = message.get("playing").and_then(Value::as_bool).unwrap_or(false);
-                        self.position_ms = message.get("progress").and_then(Value::as_i64).unwrap_or(self.position_ms);
-                        self.duration_ms = message.get("duration").and_then(Value::as_i64).unwrap_or(self.duration_ms);
-                        self.current_id = message.get("id").and_then(Value::as_i64);
-                        self.last_tick = Some(Instant::now());
+    fn apply_playback_state(&mut self, value: &Value) {
+        if let Some(messages) = value.as_array() {
+            for message in messages {
+                if message.get("type").and_then(Value::as_str) == Some("now-playing") {
+                    self.now_title = message.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+                    self.now_artist = message.get("artist").and_then(Value::as_str).unwrap_or("").to_owned();
+                    self.now_playing = message.get("playing").and_then(Value::as_bool).unwrap_or(false);
+                    self.position_ms = message.get("progress").and_then(Value::as_i64).unwrap_or(self.position_ms);
+                    self.duration_ms = message.get("duration").and_then(Value::as_i64).unwrap_or(self.duration_ms);
+                    self.current_id = message.get("id").and_then(Value::as_i64);
+                    self.last_tick = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    fn start_playback_polling(&mut self) {
+        let (Some(client), Some(fingerprint)) = (self.client.clone(), self.fingerprint.clone()) else { return };
+        let base = self.base_url();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || loop {
+            let result = client.get(format!("{base}/longpolling")).send();
+            match result {
+                Ok(response) => {
+                    if certificate_fingerprint(&response).as_deref() != Some(fingerprint.as_str()) || !response.status().is_success() {
+                        break;
+                    }
+                    match response.json::<Value>() {
+                        Ok(value) => if tx.send(value).is_err() { break; },
+                        Err(_) => std::thread::sleep(Duration::from_millis(500)),
                     }
                 }
-            },
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+            }
+        });
+        self.poll_rx = Some(rx);
+    }
+
+    fn refresh_now_playing(&mut self) {
+        match self.get_json("/longpolling") {
+            Ok(value) => self.apply_playback_state(&value),
             Err(error) => self.status = format!("Connected, but couldn't refresh playback state: {error}"),
         }
     }
@@ -347,6 +375,10 @@ fn format_time(ms: i64) -> String {
 impl eframe::App for PulseRemoteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(egui::Visuals::dark());
+        if let Some(rx) = &self.poll_rx {
+            let updates: Vec<Value> = rx.try_iter().collect();
+            for update in updates { self.apply_playback_state(&update); }
+        }
         if self.now_playing {
             if let Some(last) = self.last_tick {
                 let elapsed = last.elapsed().as_millis() as i64;

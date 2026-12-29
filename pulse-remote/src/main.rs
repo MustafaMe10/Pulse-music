@@ -1,5 +1,6 @@
 use eframe::egui;
 use arabic::{reshape, Direction};
+use unicode_bidi::BidiInfo;
 use reqwest::blocking::{Client, Response};
 use serde::Deserialize;
 use serde_json::Value;
@@ -403,13 +404,25 @@ fn format_time(ms: i64) -> String {
 }
 
 // egui's basic layout does not perform Arabic contextual shaping or bidi.
-// Shape display strings only; keep the original VLC values for IDs and requests.
+// Shape in logical order, then apply Unicode's bidi algorithm to reorder mixed
+// Arabic/Latin runs. This keeps English words and numbers in their normal order.
 fn display_text(text: &str) -> String {
-    if text.chars().any(is_arabic_char) {
-        reshape(text, Direction::RightToLeft)
-    } else {
-        text.to_owned()
+    if !text.chars().any(is_arabic_char) {
+        return text.to_owned();
     }
+
+    let shaped = reshape(text, Direction::Logical);
+    let bidi = BidiInfo::new(&shaped, None);
+    let mut visual = String::with_capacity(shaped.len());
+
+    for (index, paragraph) in bidi.paragraphs.iter().enumerate() {
+        if index > 0 {
+            visual.push('\\n');
+        }
+        visual.push_str(&bidi.reorder_line(paragraph, paragraph.range.clone()));
+    }
+
+    visual
 }
 
 fn is_arabic_char(ch: char) -> bool {

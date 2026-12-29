@@ -5,7 +5,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 struct DeviceCandidate { interface: String, address: IpAddr, port: u16 }
@@ -46,6 +47,7 @@ struct PulseRemoteApp {
     duration_ms: i64,
     current_id: Option<i64>,
     library_loading: bool,
+    last_tick: Option<Instant>,
 }
 
 impl PulseRemoteApp {
@@ -263,6 +265,7 @@ impl PulseRemoteApp {
                     self.now_playing = true;
                     self.position_ms = 0;
                     self.duration_ms = item.duration;
+                    self.last_tick = Some(Instant::now());
                     self.status = format!("Playing {}.", item.title);
                     self.refresh_now_playing();
                 } else { self.status = format!("VLC could not play this item (HTTP {}).", response.status()); }
@@ -271,10 +274,11 @@ impl PulseRemoteApp {
         }
     }
 
-    fn playback_event(&mut self, message: &str, id: Option<i64>) -> bool {
+    fn playback_event(&mut self, message: &str, id: Option<i64>, long_value: Option<i64>) -> bool {
         let Some(client) = self.client.clone() else { return false };
         let mut request = client.get(format!("{}/playback-event", self.base_url())).query(&[("message", message)]);
         if let Some(value) = id { request = request.query(&[("id", value.to_string())]); }
+        if let Some(value) = long_value { request = request.query(&[("longValue", value.to_string())]); }
         match request.send() {
             Ok(response) => {
                 if !self.response_matches_pin(&response) { self.status = "Phone certificate changed.".into(); return false; }
@@ -285,7 +289,7 @@ impl PulseRemoteApp {
     }
 
     fn toggle_play_pause(&mut self) {
-        if self.playback_event(if self.now_playing { "pause" } else { "play" }, None) {
+        if self.playback_event(if self.now_playing { "pause" } else { "play" }, None, None) {
             self.now_playing = !self.now_playing;
             self.status = if self.now_playing { "Playback resumed.".into() } else { "Playback paused.".into() };
         }
@@ -295,8 +299,10 @@ impl PulseRemoteApp {
         if self.current_id.is_none() { self.status = "Play a song first.".into(); return; }
         let target = (self.position_ms + delta).max(0);
         let target = if self.duration_ms > 0 { target.min(self.duration_ms) } else { target };
-        if self.playback_event("set-progress", Some(target)) {
+        // VLC reads seek position from longValue, not id.
+        if self.playback_event("set-progress", None, Some(target)) {
             self.position_ms = target;
+            self.last_tick = Some(Instant::now());
             self.status = if delta > 0 { "Skipped forward 5 seconds.".into() } else { "Skipped back 5 seconds.".into() };
         }
     }
@@ -309,9 +315,10 @@ impl PulseRemoteApp {
                         self.now_title = message.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
                         self.now_artist = message.get("artist").and_then(Value::as_str).unwrap_or("").to_owned();
                         self.now_playing = message.get("playing").and_then(Value::as_bool).unwrap_or(false);
-                        self.position_ms = message.get("progress").and_then(Value::as_i64).unwrap_or(0);
-                        self.duration_ms = message.get("duration").and_then(Value::as_i64).unwrap_or(0);
+                        self.position_ms = message.get("progress").and_then(Value::as_i64).unwrap_or(self.position_ms);
+                        self.duration_ms = message.get("duration").and_then(Value::as_i64).unwrap_or(self.duration_ms);
                         self.current_id = message.get("id").and_then(Value::as_i64);
+                        self.last_tick = Some(Instant::now());
                     }
                 }
             },
@@ -340,6 +347,16 @@ fn format_time(ms: i64) -> String {
 impl eframe::App for PulseRemoteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(egui::Visuals::dark());
+        if self.now_playing {
+            if let Some(last) = self.last_tick {
+                let elapsed = last.elapsed().as_millis() as i64;
+                if elapsed > 0 {
+                    self.position_ms = (self.position_ms + elapsed).min(if self.duration_ms > 0 { self.duration_ms } else { i64::MAX });
+                    self.last_tick = Some(Instant::now());
+                }
+            } else { self.last_tick = Some(Instant::now()); }
+        } else { self.last_tick = None; }
+        ctx.request_repaint_after(Duration::from_millis(250));
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| { ui.heading("Pulse Remote"); ui.separator(); ui.label("Native Rust"); });
         });
@@ -447,10 +464,36 @@ impl eframe::App for PulseRemoteApp {
     }
 }
 
+fn configure_fonts(ctx: &egui::Context) {
+    // Use a Windows font with Arabic glyphs instead of egui's Latin-focused default.
+    let candidates = [
+        "C:\\Windows\\Fonts\\tahoma.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+    ];
+    let font_path = candidates.iter().find(|path| std::path::Path::new(path).exists());
+    if let Some(path) = font_path {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "windows_arabic".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts.families.entry(egui::FontFamily::Proportional)
+                .or_default().insert(0, "windows_arabic".to_owned());
+            fonts.families.entry(egui::FontFamily::Monospace)
+                .or_default().push("windows_arabic".to_owned());
+            ctx.set_fonts(fonts);
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 720.0]).with_min_inner_size([760.0, 540.0]),
         ..Default::default()
     };
-    eframe::run_native("Pulse Remote", options, Box::new(|_cc| Ok(Box::<PulseRemoteApp>::default())))
+    eframe::run_native("Pulse Remote", options, Box::new(|cc| {
+        configure_fonts(&cc.egui_ctx);
+        Ok(Box::<PulseRemoteApp>::default())
+    }))
 }

@@ -322,9 +322,11 @@ impl PulseRemoteApp {
                     self.now_title = message.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
                     self.now_artist = message.get("artist").and_then(Value::as_str).unwrap_or("").to_owned();
                     self.now_playing = message.get("playing").and_then(Value::as_bool).unwrap_or(false);
-                    // VLC NowPlaying serializes service.getTime() as time and service.length as length.
-                    self.position_ms = message.get("time").and_then(Value::as_i64).unwrap_or(self.position_ms);
-                    self.duration_ms = message.get("length").and_then(Value::as_i64).unwrap_or(self.duration_ms);
+                    // VLC's NowPlaying JSON uses "progress" and "duration"
+                    // (not "time"/"length"). Both values are milliseconds from
+                    // the phone's active media session.
+                    self.position_ms = message.get("progress").and_then(Value::as_i64).unwrap_or(self.position_ms);
+                    self.duration_ms = message.get("duration").and_then(Value::as_i64).unwrap_or(self.duration_ms);
                     self.current_id = message.get("id").and_then(Value::as_i64);
                     self.last_tick = Some(Instant::now());
                 }

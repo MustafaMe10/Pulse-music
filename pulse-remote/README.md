@@ -1,24 +1,27 @@
 # Pulse Remote
 
-Pulse Remote is a native Rust desktop companion for VLC for Android. It uses egui; it does not embed a browser, WebView2, or Electron.
+Pulse Remote is a native Rust desktop companion for VLC for Android. It uses egui; it does not embed a browser or Electron.
 
-## Implemented so far
+## Current implementation
 
-- Native Windows desktop window.
-- Windows adapter-gateway discovery for VLC's preferred HTTPS port (8443) and nearby fallback ports.
-- Manual HTTPS address entry.
-- HTTPS preflight and display of the phone certificate's SHA-256 fingerprint.
-- Explicit first-connection trust confirmation before requesting an OTP.
-- VLC's actual OTP flow: POST `/code`, enter the six-digit code displayed by VLC on the phone, SHA-256 hash of `code + challenge`, then POST `/verify-code`.
-- Session cookies retained in memory by the HTTP client for the current app session.
+- Native Windows desktop window and Windows adapter-gateway discovery for VLC HTTPS (8443 and nearby fallback ports).
+- Manual HTTPS address entry and first-connection certificate fingerprint review.
+- VLC's actual OTP flow: POST `/code`, enter the six-digit code shown by VLC, SHA-256 hash of `code + challenge`, then POST `/verify-code`.
+- Session cookies retained in memory for the current app session.
+- Music library lists for tracks, artists, albums, and genres using VLC's audio endpoints.
+- Artist, album, and genre detail browsing.
+- Play and pause controls, plus 5-second backward/forward seeking using VLC's `set-progress` command and its `longValue` parameter.
+- Background polling of VLC's `/longpolling` endpoint for current title, artist, playing state, position, and duration.
+- Elapsed-time display advances locally between VLC state updates.
+- Loads Windows Tahoma (or Arial) as an Arabic-capable font when available, so Arabic track names are not rendered as missing-glyph squares.
 
-## Not implemented yet
+## Still to do
 
-Music-library browsing, artist/album/genre/favorites filters, artwork, playback commands, WebSocket updates, persistent certificate pin storage, and a verified fully-offline runtime test. The current login milestone does not yet make the Music panel functional.
+Artwork presentation, favorites and recently-added views, a true added/download timestamp, persistent certificate-pin storage, stronger first-connection verification, and a verified fully-offline runtime test are not complete.
 
 ## TLS trust
 
-VLC for Android creates a local self-signed HTTPS certificate. Pulse Remote therefore allows the TLS handshake to complete only so it can display the certificate fingerprint. It does not request an OTP until the user explicitly confirms the fingerprint. The fingerprint is checked again on subsequent login requests. Only approve a fingerprint when you know the endpoint is your own phone. Trust is currently session-only.
+VLC for Android creates a local self-signed HTTPS certificate. Pulse Remote currently allows the TLS handshake to complete so it can display the certificate fingerprint. It checks that fingerprint again on requests and asks for explicit approval before requesting an OTP. This first-connection trust is session-only; compare the fingerprint through a trusted channel before approving it.
 
 ## Build on Windows 10 x64
 
@@ -31,8 +34,8 @@ For an optimized build:
 
     cargo build --release
 
-The executable will be at `target\\release\\pulse-remote.exe`. The first build needs internet access to download Rust crates; the application is designed to use the local network at runtime.
+The executable will be at `target\\release\\pulse-remote.exe`. The first build needs internet access to download Rust crates; the application is designed to use the local connection at runtime.
 
 ## VLC compatibility
 
-The client follows VLC for Android Remote Access authentication endpoints. VLC uses HTTPS on port 8443 by default and increments to a nearby free port when needed. The HTTP listener is not used for OTP authentication.
+The client follows VLC for Android Remote Access authentication endpoints. VLC uses HTTPS on port 8443 by default and increments to a nearby free port when needed.

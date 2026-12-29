@@ -125,7 +125,7 @@ impl PulseRemoteApp {
     }
 
     fn request_login_code(&mut self) {
-        let Some(client) = self.client.as_ref() else { return };
+        let Some(client) = self.client.clone() else { return };
         let address = self.manual_address.trim().trim_end_matches('/').to_owned();
         match client.post(format!("{address}/code")).send() {
             Ok(response) => {
@@ -152,7 +152,7 @@ impl PulseRemoteApp {
     }
 
     fn verify_login_code(&mut self) {
-        let (Some(client), Some(challenge)) = (self.client.as_ref(), self.challenge.as_ref()) else { return };
+        let (Some(client), Some(challenge)) = (self.client.clone(), self.challenge.clone()) else { return };
         let address = self.manual_address.trim().trim_end_matches('/').to_owned();
         let mut hasher = Sha256::new();
         hasher.update(format!("{}{}", self.otp_code.trim(), challenge).as_bytes());

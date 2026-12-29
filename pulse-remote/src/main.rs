@@ -338,19 +338,35 @@ impl PulseRemoteApp {
         let (Some(client), Some(fingerprint)) = (self.client.clone(), self.fingerprint.clone()) else { return };
         let base = self.base_url();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || loop {
-            let result = client.get(format!("{base}/longpolling")).send();
-            match result {
-                Ok(response) => {
-                    if certificate_fingerprint(&response).as_deref() != Some(fingerprint.as_str()) || !response.status().is_success() {
-                        break;
+        std::thread::spawn(move || {
+            let mut consecutive_failures = 0_u8;
+            loop {
+                let result = client.get(format!("{base}/longpolling")).send();
+                match result {
+                    Ok(response) => {
+                        if certificate_fingerprint(&response).as_deref() != Some(fingerprint.as_str()) || !response.status().is_success() {
+                            let _ = tx.send(serde_json::json!({"_pulse_remote_disconnected": true}));
+                            break;
+                        }
+                        match response.json::<Value>() {
+                            Ok(value) => {
+                                consecutive_failures = 0;
+                                if tx.send(value).is_err() { break; }
+                            }
+                            Err(_) => {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                            }
+                        }
                     }
-                    match response.json::<Value>() {
-                        Ok(value) => if tx.send(value).is_err() { break; },
-                        Err(_) => std::thread::sleep(Duration::from_millis(500)),
+                    Err(_) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
                     }
                 }
-                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                if consecutive_failures >= 3 {
+                    let _ = tx.send(serde_json::json!({"_pulse_remote_disconnected": true}));
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
             }
         });
         self.poll_rx = Some(rx);
@@ -361,6 +377,29 @@ impl PulseRemoteApp {
             Ok(value) => self.apply_playback_state(&value),
             Err(error) => self.status = format!("Connected, but couldn't refresh playback state: {error}"),
         }
+    }
+
+    fn disconnect(&mut self, reason: &str) {
+        // Dropping the receiver stops the background polling worker on its next send.
+        self.poll_rx = None;
+        self.client = None;
+        self.challenge = None;
+        self.fingerprint = None;
+        self.otp_code.clear();
+        self.trusted = false;
+        self.authenticated = false;
+        self.library.clear();
+        self.library_loading = false;
+        self.filter = "All".into();
+        self.item_kind = "All".into();
+        self.now_title.clear();
+        self.now_artist.clear();
+        self.now_playing = false;
+        self.position_ms = 0;
+        self.duration_ms = 0;
+        self.current_id = None;
+        self.last_tick = None;
+        self.status = reason.to_owned();
     }
 }
 
@@ -441,7 +480,13 @@ impl eframe::App for PulseRemoteApp {
         ctx.set_visuals(egui::Visuals::dark());
         if let Some(rx) = &self.poll_rx {
             let updates: Vec<Value> = rx.try_iter().collect();
-            for update in updates { self.apply_playback_state(&update); }
+            for update in updates {
+                if update.get("_pulse_remote_disconnected").and_then(Value::as_bool) == Some(true) {
+                    self.disconnect("Disconnected: VLC Remote Access is no longer reachable.");
+                    break;
+                }
+                self.apply_playback_state(&update);
+            }
         }
         if self.now_playing {
             if let Some(last) = self.last_tick {
@@ -500,7 +545,14 @@ impl eframe::App for PulseRemoteApp {
                         if ui.button("New code").clicked() { self.request_login_code(); }
                     });
                 }
-                if self.authenticated { ui.colored_label(egui::Color32::LIGHT_GREEN, "Connected to VLC"); }
+                if self.authenticated {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(egui::Color32::LIGHT_GREEN, "Connected to VLC");
+                        if ui.button("Disconnect").clicked() {
+                            self.disconnect("Disconnected from phone.");
+                        }
+                    });
+                }
             });
 
             if self.authenticated {

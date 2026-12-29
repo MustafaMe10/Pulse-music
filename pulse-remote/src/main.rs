@@ -41,7 +41,7 @@ struct PulseRemoteApp {
     library: Vec<LibraryItem>,
     filter: String,
     item_kind: String,
-    sort_ascending: bool,
+    sort_descending: bool,
     now_title: String,
     now_artist: String,
     now_playing: bool,
@@ -518,11 +518,11 @@ impl eframe::App for PulseRemoteApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Sort:");
-                    if ui.selectable_label(self.sort_ascending, "A–Z").clicked() {
-                        self.sort_ascending = true;
+                    if ui.selectable_label(!self.sort_descending, "A–Z").clicked() {
+                        self.sort_descending = false;
                     }
-                    if ui.selectable_label(!self.sort_ascending, "Z–A").clicked() {
-                        self.sort_ascending = false;
+                    if ui.selectable_label(self.sort_descending, "Z–A").clicked() {
+                        self.sort_descending = true;
                     }
                 });
                 if self.library_loading { ui.spinner(); }
@@ -531,7 +531,7 @@ impl eframe::App for PulseRemoteApp {
                     let mut items = self.library.clone();
                     items.sort_by(|a, b| {
                         let order = compare_titles(&a.title, &b.title);
-                        if self.sort_ascending { order } else { order.reverse() }
+                        if self.sort_descending { order.reverse() } else { order }
                     });
                     for item in items {
                         let is_track = self.item_kind == "All" || self.item_kind == "Tracks";

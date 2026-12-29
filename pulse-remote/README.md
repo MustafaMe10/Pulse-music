@@ -1,26 +1,24 @@
 # Pulse Remote
 
-Pulse Remote is a lightweight, native Windows desktop companion for VLC for Android.
+Pulse Remote is a native Rust desktop companion for VLC for Android. It uses egui; it does not embed a browser, WebView2, or Electron.
 
-## Goals
+## Implemented so far
 
-- Rust application with a simple native GUI.
-- No Electron, embedded browser, or WebView2.
-- Detect VLC for Android over a local USB-tethered network.
-- Browse the phone's music library with filters.
-- Control playback from Windows.
-- Work without an internet connection after installation.
+- Native Windows desktop window.
+- Windows adapter-gateway discovery for VLC's preferred HTTPS port (8443) and nearby fallback ports.
+- Manual HTTPS address entry.
+- HTTPS preflight and display of the phone certificate's SHA-256 fingerprint.
+- Explicit first-connection trust confirmation before requesting an OTP.
+- VLC's actual OTP flow: POST `/code`, enter the six-digit code displayed by VLC on the phone, SHA-256 hash of `code + challenge`, then POST `/verify-code`.
+- Session cookies retained in memory by the HTTP client for the current app session.
 
-## Current status
+## Not implemented yet
 
-This is the initial desktop scaffold. It currently provides:
+Music-library browsing, artist/album/genre/favorites filters, artwork, playback commands, WebSocket updates, persistent certificate pin storage, and a verified fully-offline runtime test. The current login milestone does not yet make the Music panel functional.
 
-- A native egui window.
-- Windows network-adapter inspection.
-- A first-pass scan of adapter gateways for VLC's usual HTTP/HTTPS listener ports.
-- A manual address field for the upcoming connection layer.
+## TLS trust
 
-Not implemented yet: VLC login/session handling, library loading, filters backed by phone data, playback commands, artwork, and a verified fully-offline workflow. A detected open port is only a candidate; it is not yet proof that VLC is responding.
+VLC for Android creates a local self-signed HTTPS certificate. Pulse Remote therefore allows the TLS handshake to complete only so it can display the certificate fingerprint. It does not request an OTP until the user explicitly confirms the fingerprint. The fingerprint is checked again on subsequent login requests. Only approve a fingerprint when you know the endpoint is your own phone. Trust is currently session-only.
 
 ## Build on Windows 10 x64
 
@@ -33,10 +31,8 @@ For an optimized build:
 
     cargo build --release
 
-The executable will be at target\release\pulse-remote.exe.
-
-The first build needs internet access to download Rust crates. The application is being designed to use only the local network at runtime.
+The executable will be at `target\\release\\pulse-remote.exe`. The first build needs internet access to download Rust crates; the application is designed to use the local network at runtime.
 
 ## VLC compatibility
 
-The companion targets the Remote Access server built into compatible versions of VLC for Android. The server uses local HTTP and HTTPS listeners and may choose a nearby free port if its preferred port is occupied. Authentication and the exact API contract must be implemented before the desktop client can control playback.
+The client follows VLC for Android Remote Access authentication endpoints. VLC uses HTTPS on port 8443 by default and increments to a nearby free port when needed. The HTTP listener is not used for OTP authentication.

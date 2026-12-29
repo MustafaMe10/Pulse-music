@@ -93,6 +93,7 @@ impl PulseRemoteApp {
             .danger_accept_invalid_certs(true)
             .tls_info(true)
             .cookie_store(true)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
         {
@@ -170,13 +171,18 @@ impl PulseRemoteApp {
                     self.trusted = false;
                     return;
                 }
-                if response.status().is_success() {
+                let login_redirect = response.status().is_redirection()
+                    && response.headers().get(reqwest::header::LOCATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(|value| value == "/" || value.ends_with("/"))
+                        .unwrap_or(false);
+                if login_redirect {
                     self.authenticated = true;
                     self.challenge = None;
                     self.otp_code.clear();
                     self.status = "VLC login accepted. Session cookie is stored for this app session.".into();
                 } else {
-                    self.status = format!("VLC did not accept the code (HTTP {}). It may have expired; request a new one.", response.status());
+                    self.status = format!("VLC did not confirm the login (HTTP {}). The code may be wrong or expired; request a new one.", response.status());
                 }
             }
             Err(error) => self.status = format!("Login verification failed: {error}"),

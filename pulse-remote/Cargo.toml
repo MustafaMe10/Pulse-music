@@ -1,0 +1,12 @@
+[package]
+name = "pulse-remote"
+version = "0.1.0"
+edition = "2021"
+description = "A lightweight native Rust desktop remote for VLC for Android"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+
+[target.'cfg(windows)'.dependencies]
+ipconfig = "=0.3.2"

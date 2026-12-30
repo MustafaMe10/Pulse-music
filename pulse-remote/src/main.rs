@@ -1,8 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui;
-use arabic::{reshape, Direction};
-use unicode_bidi::BidiInfo;
+use native_windows_gui as nwg;
+use native_windows_derive::NwgUi;
+use nwg::NativeUi;
+use std::cell::RefCell;
 use reqwest::blocking::{Client, Response};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
@@ -10,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
-use std::sync::{mpsc::Receiver, Arc};
+use std::sync::mpsc::Receiver;
 
 #[derive(Clone, Debug)]
 struct DeviceCandidate { interface: String, address: IpAddr, port: u16 }
@@ -504,19 +505,11 @@ fn is_arabic_char(ch: char) -> bool {
         0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF |
         0xFB50..=0xFDFF | 0xFE70..=0xFEFF
     )
-}
-
-impl eframe::App for PulseRemoteApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.set_visuals(egui::Visuals::dark());
-        // The channel is bounded to one item, so process at most one snapshot per frame.
-        // This avoids both a temporary Vec allocation and borrowing the receiver while mutating self.
+    fn tick(&mut self) {
         let poll_message = self.poll_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         match poll_message {
             Some(PollMessage::Update(update)) => self.apply_playback_state(&update),
-            Some(PollMessage::Disconnected) => {
-                self.disconnect("Disconnected: VLC Remote Access is no longer reachable.");
-            }
+            Some(PollMessage::Disconnected) => self.disconnect("Disconnected: VLC Remote Access is no longer reachable."),
             None => {}
         }
         if self.now_playing {
@@ -525,194 +518,403 @@ impl eframe::App for PulseRemoteApp {
                 if elapsed > 0 {
                     self.position_ms = (self.position_ms + elapsed).min(if self.duration_ms > 0 { self.duration_ms } else { i64::MAX });
                     self.last_tick = Some(Instant::now());
-                    // If VLC does not send an explicit empty now-playing event,
-                    // finish locally once the reported track duration is reached.
                     if self.duration_ms > 0 && self.position_ms >= self.duration_ms {
                         self.clear_current_track();
                     }
                 }
-            } else { self.last_tick = Some(Instant::now()); }
-        } else { self.last_tick = None; }
-        ctx.request_repaint_after(Duration::from_millis(250));
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.horizontal(|ui| { ui.heading("Pulse Remote"); ui.separator(); ui.label("Native Rust"); });
-        });
-        egui::SidePanel::left("devices").resizable(false).default_width(225.0).show(ctx, |ui| {
-            ui.heading("Devices");
-            if ui.button("↻  Scan for devices").clicked() && !self.scanning { self.scan_devices(); }
-            ui.add_space(8.0);
-            for (index, device) in self.candidates.iter().enumerate() {
-                let label = format!("{}\n{}:{}", device.interface, device.address, device.port);
-                if ui.selectable_label(self.selected == Some(index), label).clicked() {
-                    self.selected = Some(index);
-                    self.manual_address = format!("https://{}:{}", device.address, device.port);
-                }
+            } else {
+                self.last_tick = Some(Instant::now());
             }
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.separator();
-                ui.weak("USB tethering or the same local network is supported.");
-            });
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Connect to your phone");
-            ui.label("Enable Remote Access in VLC for Android.");
-            ui.group(|ui| {
-                ui.label("VLC HTTPS address");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.manual_address).hint_text("https://192.168.x.x:8443").desired_width(300.0));
-                    if ui.button("Check").clicked() { self.connect_for_certificate(); }
-                });
-                if let Some(fingerprint) = &self.fingerprint {
-                    ui.label("Phone certificate SHA-256:");
-                    ui.monospace(fingerprint);
-                    if !self.trusted {
-                        ui.colored_label(egui::Color32::YELLOW, "Only approve this if it is your phone.");
-                        if ui.button("I trust this phone — request login code").clicked() {
-                            self.trusted = true; self.request_login_code();
-                        }
-                    }
-                }
-                if self.challenge.is_some() && !self.authenticated {
-                    ui.label("Enter the six-digit code shown in VLC:");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.otp_code).desired_width(130.0));
-                        if ui.button("Verify code").clicked() { self.verify_login_code(); }
-                        if ui.button("New code").clicked() { self.request_login_code(); }
-                    });
-                }
-                if self.authenticated {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::LIGHT_GREEN, "Connected to VLC");
-                        if ui.button("Disconnect").clicked() {
-                            self.disconnect("Disconnected from phone.");
-                        }
-                    });
-                }
-            });
-
-            if self.authenticated {
-                ui.add_space(12.0);
-                ui.heading("Now Playing");
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let title = display_text(if self.now_title.is_empty() { "Nothing playing" } else { &self.now_title });
-                        let artist = display_text(&self.now_artist);
-                        ui.strong(&title);
-                        ui.weak(&artist);
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Refresh").clicked() { self.refresh_now_playing(); }
-                    });
-                });
-                if self.current_id.is_some() && !self.now_title.is_empty() {
-                    ui.horizontal(|ui| {
-                        if ui.button("⏪ 5 sec").clicked() { self.seek_by(-5000); }
-                        if ui.button(if self.now_playing { "⏸ Pause" } else { "▶ Play" }).clicked() { self.toggle_play_pause(); }
-                        if ui.button("5 sec ⏩").clicked() { self.seek_by(5000); }
-                        ui.label(format!("{} / {}", format_time(self.position_ms), format_time(self.duration_ms)));
-                    });
-                }
-                ui.add_space(10.0);
-                ui.separator();
-                ui.heading("Music Library");
-                ui.horizontal_wrapped(|ui| {
-                    for filter in ["All", "Artists", "Albums", "Genres"] {
-                        if ui.selectable_label(self.filter == filter, filter).clicked() { self.load_library(filter); }
-                    }
-                    if self.item_kind != self.filter && ui.button("← Back to category").clicked() { self.load_library(&self.filter.clone()); }
-                    if ui.button("Reload").clicked() { self.load_library(&self.filter.clone()); }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Sort:");
-                    if ui.selectable_label(!self.sort_descending, "A–Z").clicked() {
-                        self.sort_descending = false;
-                        self.sort_library();
-                    }
-                    if ui.selectable_label(self.sort_descending, "Z–A").clicked() {
-                        self.sort_descending = true;
-                        self.sort_library();
-                    }
-                });
-                if self.library_loading { ui.spinner(); }
-                let is_track = self.item_kind == "All" || self.item_kind == "Tracks";
-                let mut clicked_item: Option<LibraryItem> = None;
-                if self.library.is_empty() {
-                    ui.weak("No items to display. Check that VLC is allowed to serve audio files and that its music library is populated.");
-                } else {
-                    // Only build widgets for rows currently visible in the scroll area.
-                    // Rendering the entire library every frame caused large transient allocations
-                    // while music was playing and the UI kept repainting.
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(
-                        ui,
-                        28.0,
-                        self.library.len(),
-                        |ui, row_range| {
-                            for index in row_range {
-                                let item = &self.library[index];
-                                let label = if item.artist.is_empty() {
-                                    item.title.as_str().to_owned()
-                                } else {
-                                    format!("{}  —  {}", item.title, item.artist)
-                                };
-                                let label = display_text(&label);
-                                ui.horizontal(|ui| {
-                                    let response = ui.selectable_label(false, label);
-                                    if response.clicked() {
-                                        clicked_item = Some(item.clone());
-                                    }
-                                    if is_track {
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.weak(format_time(item.duration));
-                                        });
-                                    }
-                                });
-                            }
-                        },
-                    );
-                }
-                if let Some(item) = clicked_item {
-                    if is_track { self.play_track(&item); } else { self.open_library_item(&item); }
-                }
-            }
-            ui.add_space(8.0);
-            let status = display_text(&self.status);
-            ui.label(&status);
-            ui.weak("Music is read directly from VLC over your local connection.");
-        });
-    }
-}
-
-fn configure_fonts(ctx: &egui::Context) {
-    // Use a Windows font with Arabic glyphs instead of egui's Latin-focused default.
-    let candidates = [
-        "C:\\Windows\\Fonts\\tahoma.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
-    ];
-    let font_path = candidates.iter().find(|path| std::path::Path::new(path).exists());
-    if let Some(path) = font_path {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "windows_arabic".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            fonts.families.entry(egui::FontFamily::Proportional)
-                .or_default().insert(0, "windows_arabic".to_owned());
-            fonts.families.entry(egui::FontFamily::Monospace)
-                .or_default().push("windows_arabic".to_owned());
-            ctx.set_fonts(fonts);
+        } else {
+            self.last_tick = None;
         }
     }
+
 }
 
-fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 720.0]).with_min_inner_size([760.0, 540.0]),
-        ..Default::default()
+fn compare_titles(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_key: Vec<u32> = left.chars().map(sort_weight).collect();
+    let right_key: Vec<u32> = right.chars().map(sort_weight).collect();
+    left_key.cmp(&right_key)
+}
+
+// Arabic letters use their alphabetic sequence, not Unicode codepoint order.
+fn sort_weight(ch: char) -> u32 {
+    let c = ch.to_lowercase().next().unwrap_or(ch);
+    let arabic = match c {
+        'ء' => Some(1), 'آ' | 'أ' | 'إ' | 'ا' => Some(2),
+        'ب' => Some(3), 'ة' | 'ت' => Some(4), 'ث' => Some(5),
+        'ج' => Some(6), 'ح' => Some(7), 'خ' => Some(8),
+        'د' => Some(9), 'ذ' => Some(10), 'ر' => Some(11),
+        'ز' => Some(12), 'س' => Some(13), 'ش' => Some(14),
+        'ص' => Some(15), 'ض' => Some(16), 'ط' => Some(17),
+        'ظ' => Some(18), 'ع' => Some(19), 'غ' => Some(20),
+        'ف' => Some(21), 'ق' => Some(22), 'ك' => Some(23),
+        'ل' => Some(24), 'م' => Some(25), 'ن' => Some(26),
+        'ه' => Some(27), 'و' | 'ؤ' => Some(28), 'ي' | 'ى' | 'ئ' => Some(29),
+        _ => None,
     };
-    eframe::run_native("Pulse Remote", options, Box::new(|cc| {
-        configure_fonts(&cc.egui_ctx);
-        Ok(Box::<PulseRemoteApp>::default())
-    }))
+    if let Some(rank) = arabic { 0x110000 + rank } else { c as u32 }
+}
+
+fn format_time(ms: i64) -> String {
+    let seconds = (ms.max(0) / 1000) as u64;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+// egui's basic layout does not perform Arabic contextual shaping or bidi.
+// Shape in logical order, then apply Unicode's bidi algorithm to reorder mixed
+// Arabic/Latin runs. This keeps English words and numbers in their normal order.
+fn display_text(text: &str) -> String {
+    if !text.chars().any(is_arabic_char) {
+        return text.to_owned();
+    }
+
+    let shaped = reshape(text, Direction::Logical);
+    let bidi = BidiInfo::new(&shaped, None);
+    let mut visual = String::with_capacity(shaped.len());
+
+    for (index, paragraph) in bidi.paragraphs.iter().enumerate() {
+        if index > 0 {
+            visual.push('\n');
+        }
+        visual.push_str(&bidi.reorder_line(paragraph, paragraph.range.clone()));
+    }
+
+    visual
+}
+
+fn is_arabic_char(ch: char) -> bool {
+    matches!(ch as u32,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF |
+        0xFB50..=0xFDFF | 0xFE70..=0xFEFF
+    )
+}
+
+
+#[derive(Default, NwgUi)]
+pub struct PulseRemoteUi {
+    #[nwg_control(size: (1000, 760), title: "Pulse Remote", flags: "WINDOW|VISIBLE")]
+    #[nwg_events(OnWindowClose: [nwg::stop_thread_dispatch()])]
+    window: nwg::Window,
+
+    #[nwg_control(parent: window, text: "Pulse Remote — VLC Remote Control", position: (12, 10), size: (960, 28))]
+    header: nwg::Label,
+
+    #[nwg_control(parent: window, text: "Devices", position: (12, 48), size: (260, 22))]
+    devices_heading: nwg::Label,
+
+    #[nwg_control(parent: window, text: "Scan for devices", position: (12, 74), size: (260, 30))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::scan])]
+    scan_button: nwg::Button,
+
+    #[nwg_control(parent: window, position: (12, 112), size: (300, 112))]
+    #[nwg_events(OnListBoxSelect: [PulseRemoteUi::select_device])]
+    devices: nwg::ListBox<String>,
+
+    #[nwg_control(parent: window, text: "VLC HTTPS address", position: (330, 48), size: (620, 22))]
+    address_label: nwg::Label,
+
+    #[nwg_control(parent: window, text: "https://192.168.x.x:8443", position: (330, 74), size: (500, 28))]
+    address: nwg::TextInput,
+
+    #[nwg_control(parent: window, text: "Check", position: (842, 74), size: (110, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::check_address])]
+    check_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Certificate fingerprint will appear here after checking the phone.", position: (330, 112), size: (620, 44))]
+    fingerprint: nwg::Label,
+
+    #[nwg_control(parent: window, text: "Trust this phone and request login code", position: (330, 160), size: (300, 30))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::trust_phone])]
+    trust_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Enter the six-digit VLC code", position: (650, 160), size: (190, 24))]
+    otp_label: nwg::Label,
+
+    #[nwg_control(parent: window, position: (650, 186), size: (120, 28))]
+    otp: nwg::TextInput,
+
+    #[nwg_control(parent: window, text: "Verify", position: (778, 186), size: (78, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::verify_code])]
+    verify_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "New code", position: (862, 186), size: (90, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::new_code])]
+    new_code_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Not connected", position: (330, 228), size: (480, 24))]
+    connection_status: nwg::Label,
+
+    #[nwg_control(parent: window, text: "Disconnect", position: (842, 224), size: (110, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::disconnect])]
+    disconnect_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Now Playing", position: (12, 270), size: (150, 24))]
+    player_heading: nwg::Label,
+
+    #[nwg_control(parent: window, text: "Nothing playing", position: (12, 298), size: (700, 28))]
+    title: nwg::Label,
+
+    #[nwg_control(parent: window, text: "", position: (12, 326), size: (700, 24))]
+    artist: nwg::Label,
+
+    #[nwg_control(parent: window, text: "Back 5 sec", position: (12, 356), size: (110, 30))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::seek_back])]
+    seek_back_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Play", position: (130, 356), size: (110, 30))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::play_pause])]
+    play_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Forward 5 sec", position: (248, 356), size: (110, 30))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::seek_forward])]
+    seek_forward_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "0:00 / 0:00", position: (370, 356), size: (220, 30))]
+    time_label: nwg::Label,
+
+    #[nwg_control(parent: window, text: "Refresh player", position: (842, 356), size: (110, 30))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::refresh_player])]
+    refresh_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Music Library", position: (12, 402), size: (180, 24))]
+    library_heading: nwg::Label,
+
+    #[nwg_control(parent: window, text: "All", position: (12, 432), size: (70, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::filter_all])]
+    all_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Artists", position: (88, 432), size: (80, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::filter_artists])]
+    artists_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Albums", position: (174, 432), size: (80, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::filter_albums])]
+    albums_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Genres", position: (260, 432), size: (80, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::filter_genres])]
+    genres_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "A–Z", position: (390, 432), size: (70, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::sort_ascending])]
+    sort_ascending_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Z–A", position: (466, 432), size: (70, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::sort_descending])]
+    sort_descending_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Back to category", position: (700, 432), size: (120, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::back_to_category])]
+    back_button: nwg::Button,
+
+    #[nwg_control(parent: window, text: "Reload", position: (842, 432), size: (110, 28))]
+    #[nwg_events(OnButtonClick: [PulseRemoteUi::reload_library])]
+    reload_button: nwg::Button,
+
+    #[nwg_control(parent: window, position: (12, 468), size: (940, 224))]
+    #[nwg_events(OnListBoxSelect: [PulseRemoteUi::activate_library_item])]
+    library: nwg::ListBox<String>,
+
+    #[nwg_control(parent: window, text: "Ready.", position: (12, 704), size: (940, 28))]
+    status: nwg::Label,
+
+    #[nwg_control(parent: window, interval: Duration::from_millis(250), active: true)]
+    #[nwg_events(OnTimerTick: [PulseRemoteUi::tick])]
+    timer: nwg::AnimationTimer,
+
+    state: RefCell<PulseRemoteApp>,
+}
+
+impl PulseRemoteUi {
+    fn sync_connection(&self) {
+        let state = self.state.borrow();
+        self.connection_status.set_text(if state.authenticated { "Connected to VLC" } else { "Not connected" });
+        self.fingerprint.set_text(state.fingerprint.as_deref().unwrap_or("Certificate fingerprint will appear here after checking the phone."));
+        self.trust_button.set_visible(state.fingerprint.is_some() && !state.trusted);
+        let show_otp = state.challenge.is_some() && !state.authenticated;
+        self.otp_label.set_visible(show_otp);
+        self.otp.set_visible(show_otp);
+        self.verify_button.set_visible(show_otp);
+        self.new_code_button.set_visible(show_otp);
+        self.disconnect_button.set_visible(state.authenticated);
+    }
+
+    fn sync_player(&self) {
+        let state = self.state.borrow();
+        self.title.set_text(if state.now_title.is_empty() { "Nothing playing" } else { &state.now_title });
+        self.artist.set_text(&state.now_artist);
+        self.play_button.set_text(if state.now_playing { "Pause" } else { "Play" });
+        self.time_label.set_text(&format!("{} / {}", format_time(state.position_ms), format_time(state.duration_ms)));
+        let active = state.current_id.is_some() && !state.now_title.is_empty();
+        self.seek_back_button.set_visible(active);
+        self.play_button.set_visible(active);
+        self.seek_forward_button.set_visible(active);
+        self.time_label.set_visible(active);
+        self.refresh_button.set_visible(state.authenticated);
+    }
+
+    fn sync_status(&self) {
+        self.status.set_text(&self.state.borrow().status);
+    }
+
+    fn sync_all(&self) {
+        self.sync_connection();
+        self.sync_player();
+        self.sync_status();
+    }
+
+    fn sync_library(&self) {
+        let state = self.state.borrow();
+        let rows = state.library.iter().map(|item| {
+            if item.artist.is_empty() {
+                item.title.clone()
+            } else {
+                format!("{}  —  {}", item.title, item.artist)
+            }
+        }).collect::<Vec<_>>();
+        self.library.set_collection(rows);
+        self.back_button.set_visible(state.item_kind != state.filter);
+    }
+
+    fn scan(&self) {
+        self.state.borrow_mut().scan_devices();
+        let rows = self.state.borrow().candidates.iter()
+            .map(|d| format!("{}  —  {}:{}", d.interface, d.address, d.port))
+            .collect::<Vec<_>>();
+        self.devices.set_collection(rows);
+        self.sync_status();
+    }
+
+    fn select_device(&self) {
+        if let Some(index) = self.devices.selection() {
+            let mut state = self.state.borrow_mut();
+            if let Some(device) = state.candidates.get(index) {
+                state.selected = Some(index);
+                state.manual_address = format!("https://{}:{}", device.address, device.port);
+                self.address.set_text(&state.manual_address);
+            }
+        }
+    }
+
+    fn check_address(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.manual_address = self.address.text();
+            state.connect_for_certificate();
+        }
+        self.sync_all();
+    }
+
+    fn trust_phone(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.trusted = true;
+            state.request_login_code();
+        }
+        self.sync_all();
+    }
+
+    fn verify_code(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.otp_code = self.otp.text();
+            state.verify_login_code();
+        }
+        self.sync_all();
+        self.sync_library();
+    }
+
+    fn new_code(&self) {
+        self.state.borrow_mut().request_login_code();
+        self.sync_all();
+    }
+
+    fn disconnect(&self) {
+        self.state.borrow_mut().disconnect("Disconnected from phone.");
+        self.sync_all();
+        self.sync_library();
+    }
+
+    fn refresh_player(&self) {
+        self.state.borrow_mut().refresh_now_playing();
+        self.sync_all();
+    }
+
+    fn play_pause(&self) {
+        self.state.borrow_mut().toggle_play_pause();
+        self.sync_all();
+    }
+
+    fn seek_back(&self) {
+        self.state.borrow_mut().seek_by(-5000);
+        self.sync_all();
+    }
+
+    fn seek_forward(&self) {
+        self.state.borrow_mut().seek_by(5000);
+        self.sync_all();
+    }
+
+    fn load_filter(&self, filter: &str) {
+        self.state.borrow_mut().load_library(filter);
+        self.sync_library();
+        self.sync_status();
+    }
+
+    fn filter_all(&self) { self.load_filter("All"); }
+    fn filter_artists(&self) { self.load_filter("Artists"); }
+    fn filter_albums(&self) { self.load_filter("Albums"); }
+    fn filter_genres(&self) { self.load_filter("Genres"); }
+
+    fn sort_ascending(&self) {
+        let mut state = self.state.borrow_mut();
+        state.sort_descending = false;
+        state.sort_library();
+        drop(state);
+        self.sync_library();
+    }
+
+    fn sort_descending(&self) {
+        let mut state = self.state.borrow_mut();
+        state.sort_descending = true;
+        state.sort_library();
+        drop(state);
+        self.sync_library();
+    }
+
+    fn back_to_category(&self) {
+        let filter = self.state.borrow().filter.clone();
+        self.load_filter(&filter);
+    }
+
+    fn reload_library(&self) {
+        let filter = self.state.borrow().filter.clone();
+        self.load_filter(&filter);
+    }
+
+    fn activate_library_item(&self) {
+        let Some(index) = self.library.selection() else { return };
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(item) = state.library.get(index).cloned() else { return };
+            let is_track = state.item_kind == "All" || state.item_kind == "Tracks";
+            if is_track { state.play_track(&item); } else { state.open_library_item(&item); }
+        }
+        self.sync_library();
+        self.sync_all();
+    }
+
+    fn tick(&self) {
+        self.state.borrow_mut().tick();
+        self.sync_all();
+    }
+}
+
+fn main() {
+    nwg::init().expect("Failed to initialize native Windows UI");
+    nwg::enable_visual_styles();
+    let _ui = PulseRemoteUi::build_ui(Default::default()).expect("Failed to build Pulse Remote window");
+    nwg::dispatch_thread_events();
 }

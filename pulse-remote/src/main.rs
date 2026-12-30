@@ -506,7 +506,7 @@ fn format_time(ms: i64) -> String {
 #[derive(Default, NwgUi)]
 pub struct PulseRemoteUi {
     #[nwg_control(size: (1000, 760), title: "Pulse Remote", flags: "WINDOW|VISIBLE")]
-    #[nwg_events(OnWindowClose: [nwg::stop_thread_dispatch()])]
+    #[nwg_events(OnInit: [PulseRemoteUi::initialize], OnWindowClose: [nwg::stop_thread_dispatch()])]
     window: nwg::Window,
 
     #[nwg_control(parent: window, text: "Pulse Remote — VLC Remote Control", position: (12, 10), size: (960, 28))]
@@ -639,6 +639,11 @@ pub struct PulseRemoteUi {
 }
 
 impl PulseRemoteUi {
+    fn initialize(&self) {
+        self.sync_all();
+        self.sync_library();
+    }
+
     fn sync_connection(&self) {
         let state = self.state.borrow();
         self.connection_status.set_text(if state.authenticated { "Connected to VLC" } else { "Not connected" });

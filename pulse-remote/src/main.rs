@@ -4,7 +4,7 @@ use eframe::egui;
 use arabic::{reshape, Direction};
 use unicode_bidi::BidiInfo;
 use reqwest::blocking::{Client, Response};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -23,6 +23,9 @@ struct LibraryItem {
     #[serde(default)] artist: String,
     #[serde(default)] duration: i64,
 }
+
+#[derive(Debug)]
+enum PollMessage { Update(Value), Disconnected }
 
 #[derive(Default)]
 struct PulseRemoteApp {
@@ -49,7 +52,7 @@ struct PulseRemoteApp {
     current_id: Option<i64>,
     library_loading: bool,
     last_tick: Option<Instant>,
-    poll_rx: Option<Receiver<Value>>,
+    poll_rx: Option<Receiver<PollMessage>>,
 }
 
 impl PulseRemoteApp {
@@ -185,13 +188,15 @@ impl PulseRemoteApp {
         }
     }
 
-    fn get_json(&self, path: &str) -> Result<Value, String> {
+    fn get_json_as<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
         let client = self.client.as_ref().ok_or("Not connected")?;
         let response = client.get(format!("{}{}", self.base_url(), path)).send().map_err(|e| e.to_string())?;
         if !self.response_matches_pin(&response) { return Err("Phone certificate changed; request stopped.".into()); }
         if !response.status().is_success() { return Err(format!("VLC returned HTTP {}", response.status())); }
-        response.json::<Value>().map_err(|e| format!("Invalid VLC response: {e}"))
+        response.json::<T>().map_err(|e| format!("Invalid VLC response: {e}"))
     }
+
+    fn get_json(&self, path: &str) -> Result<Value, String> { self.get_json_as(path) }
 
     fn sort_library(&mut self) {
         let descending = self.sort_descending;
@@ -212,15 +217,12 @@ impl PulseRemoteApp {
             "Genres" => "/genre-list",
             _ => "/track-list",
         };
-        match self.get_json(endpoint) {
-            Ok(value) => match serde_json::from_value::<Vec<LibraryItem>>(value) {
-                Ok(items) => {
-                    self.library = items;
-                    self.sort_library();
-                    self.status = format!("Loaded {} item(s) from VLC.", self.library.len());
-                }
-                Err(error) => self.status = format!("Could not read VLC library list: {error}"),
-            },
+        match self.get_json_as::<Vec<LibraryItem>>(endpoint) {
+            Ok(items) => {
+                self.library = items;
+                self.sort_library();
+                self.status = format!("Loaded {} item(s) from VLC.", self.library.len());
+            }
             Err(error) => self.status = format!("Could not load music library: {error}"),
         }
         self.library_loading = false;
@@ -344,7 +346,8 @@ impl PulseRemoteApp {
     fn start_playback_polling(&mut self) {
         let (Some(client), Some(fingerprint)) = (self.client.clone(), self.fingerprint.clone()) else { return };
         let base = self.base_url();
-        let (tx, rx) = std::sync::mpsc::channel();
+        // Keep at most one pending playback snapshot; stale snapshots are useless.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut consecutive_failures = 0_u8;
             loop {
@@ -352,13 +355,14 @@ impl PulseRemoteApp {
                 match result {
                     Ok(response) => {
                         if certificate_fingerprint(&response).as_deref() != Some(fingerprint.as_str()) || !response.status().is_success() {
-                            let _ = tx.send(serde_json::json!({"_pulse_remote_disconnected": true}));
+                            let _ = tx.send(PollMessage::Disconnected);
                             break;
                         }
                         match response.json::<Value>() {
                             Ok(value) => {
                                 consecutive_failures = 0;
-                                if tx.send(value).is_err() { break; }
+                                // Never queue old playback states behind newer ones.
+                                let _ = tx.try_send(PollMessage::Update(value));
                             }
                             Err(_) => {
                                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -370,7 +374,7 @@ impl PulseRemoteApp {
                     }
                 }
                 if consecutive_failures >= 3 {
-                    let _ = tx.send(serde_json::json!({"_pulse_remote_disconnected": true}));
+                    let _ = tx.send(PollMessage::Disconnected);
                     break;
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -485,15 +489,19 @@ fn is_arabic_char(ch: char) -> bool {
 impl eframe::App for PulseRemoteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(egui::Visuals::dark());
+        let mut disconnected = false;
         if let Some(rx) = &self.poll_rx {
-            let updates: Vec<Value> = rx.try_iter().collect();
-            for update in updates {
-                if update.get("_pulse_remote_disconnected").and_then(Value::as_bool) == Some(true) {
-                    self.disconnect("Disconnected: VLC Remote Access is no longer reachable.");
-                    break;
+            loop {
+                match rx.try_recv() {
+                    Ok(PollMessage::Update(update)) => self.apply_playback_state(&update),
+                    Ok(PollMessage::Disconnected) => { disconnected = true; break; }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { disconnected = true; break; }
                 }
-                self.apply_playback_state(&update);
             }
+        }
+        if disconnected {
+            self.disconnect("Disconnected: VLC Remote Access is no longer reachable.");
         }
         if self.now_playing {
             if let Some(last) = self.last_tick {

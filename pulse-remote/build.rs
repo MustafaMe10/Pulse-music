@@ -3,8 +3,7 @@ fn main() {
     {
         let mut resource = winres::WindowsResource::new();
         resource.set_icon("../note_audio_music_3097.ico");
-        // NWG uses GetWindowSubclass from Comctl32 v6. Without this
-        // dependency Windows may bind the older system Comctl32 exports.
+        // Activate the v6 Common Controls side-by-side assembly used by NWG.
         resource.set_manifest(r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
@@ -29,6 +28,7 @@ fn main() {
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
     </application>
   </compatibility>
 </assembly>

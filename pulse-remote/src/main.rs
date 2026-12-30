@@ -433,6 +433,31 @@ impl PulseRemoteApp {
         self.last_tick = None;
         self.status = reason.to_owned();
     }
+
+    fn tick(&mut self) {
+        let poll_message = self.poll_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        match poll_message {
+            Some(PollMessage::Update(update)) => self.apply_playback_state(&update),
+            Some(PollMessage::Disconnected) => self.disconnect("Disconnected: VLC Remote Access is no longer reachable."),
+            None => {}
+        }
+        if self.now_playing {
+            if let Some(last) = self.last_tick {
+                let elapsed = last.elapsed().as_millis() as i64;
+                if elapsed > 0 {
+                    self.position_ms = (self.position_ms + elapsed).min(if self.duration_ms > 0 { self.duration_ms } else { i64::MAX });
+                    self.last_tick = Some(Instant::now());
+                    if self.duration_ms > 0 && self.position_ms >= self.duration_ms {
+                        self.clear_current_track();
+                    }
+                }
+            } else {
+                self.last_tick = Some(Instant::now());
+            }
+        } else {
+            self.last_tick = None;
+        }
+    }
 }
 
 fn certificate_fingerprint(response: &Response) -> Option<String> {
@@ -477,120 +502,6 @@ fn format_time(ms: i64) -> String {
     let seconds = (ms.max(0) / 1000) as u64;
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
-
-// egui's basic layout does not perform Arabic contextual shaping or bidi.
-// Shape in logical order, then apply Unicode's bidi algorithm to reorder mixed
-// Arabic/Latin runs. This keeps English words and numbers in their normal order.
-fn display_text(text: &str) -> String {
-    if !text.chars().any(is_arabic_char) {
-        return text.to_owned();
-    }
-
-    let shaped = reshape(text, Direction::Logical);
-    let bidi = BidiInfo::new(&shaped, None);
-    let mut visual = String::with_capacity(shaped.len());
-
-    for (index, paragraph) in bidi.paragraphs.iter().enumerate() {
-        if index > 0 {
-            visual.push('\n');
-        }
-        visual.push_str(&bidi.reorder_line(paragraph, paragraph.range.clone()));
-    }
-
-    visual
-}
-
-fn is_arabic_char(ch: char) -> bool {
-    matches!(ch as u32,
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF |
-        0xFB50..=0xFDFF | 0xFE70..=0xFEFF
-    )
-    fn tick(&mut self) {
-        let poll_message = self.poll_rx.as_ref().and_then(|rx| rx.try_recv().ok());
-        match poll_message {
-            Some(PollMessage::Update(update)) => self.apply_playback_state(&update),
-            Some(PollMessage::Disconnected) => self.disconnect("Disconnected: VLC Remote Access is no longer reachable."),
-            None => {}
-        }
-        if self.now_playing {
-            if let Some(last) = self.last_tick {
-                let elapsed = last.elapsed().as_millis() as i64;
-                if elapsed > 0 {
-                    self.position_ms = (self.position_ms + elapsed).min(if self.duration_ms > 0 { self.duration_ms } else { i64::MAX });
-                    self.last_tick = Some(Instant::now());
-                    if self.duration_ms > 0 && self.position_ms >= self.duration_ms {
-                        self.clear_current_track();
-                    }
-                }
-            } else {
-                self.last_tick = Some(Instant::now());
-            }
-        } else {
-            self.last_tick = None;
-        }
-    }
-
-}
-
-fn compare_titles(left: &str, right: &str) -> std::cmp::Ordering {
-    let left_key: Vec<u32> = left.chars().map(sort_weight).collect();
-    let right_key: Vec<u32> = right.chars().map(sort_weight).collect();
-    left_key.cmp(&right_key)
-}
-
-// Arabic letters use their alphabetic sequence, not Unicode codepoint order.
-fn sort_weight(ch: char) -> u32 {
-    let c = ch.to_lowercase().next().unwrap_or(ch);
-    let arabic = match c {
-        'ء' => Some(1), 'آ' | 'أ' | 'إ' | 'ا' => Some(2),
-        'ب' => Some(3), 'ة' | 'ت' => Some(4), 'ث' => Some(5),
-        'ج' => Some(6), 'ح' => Some(7), 'خ' => Some(8),
-        'د' => Some(9), 'ذ' => Some(10), 'ر' => Some(11),
-        'ز' => Some(12), 'س' => Some(13), 'ش' => Some(14),
-        'ص' => Some(15), 'ض' => Some(16), 'ط' => Some(17),
-        'ظ' => Some(18), 'ع' => Some(19), 'غ' => Some(20),
-        'ف' => Some(21), 'ق' => Some(22), 'ك' => Some(23),
-        'ل' => Some(24), 'م' => Some(25), 'ن' => Some(26),
-        'ه' => Some(27), 'و' | 'ؤ' => Some(28), 'ي' | 'ى' | 'ئ' => Some(29),
-        _ => None,
-    };
-    if let Some(rank) = arabic { 0x110000 + rank } else { c as u32 }
-}
-
-fn format_time(ms: i64) -> String {
-    let seconds = (ms.max(0) / 1000) as u64;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
-// egui's basic layout does not perform Arabic contextual shaping or bidi.
-// Shape in logical order, then apply Unicode's bidi algorithm to reorder mixed
-// Arabic/Latin runs. This keeps English words and numbers in their normal order.
-fn display_text(text: &str) -> String {
-    if !text.chars().any(is_arabic_char) {
-        return text.to_owned();
-    }
-
-    let shaped = reshape(text, Direction::Logical);
-    let bidi = BidiInfo::new(&shaped, None);
-    let mut visual = String::with_capacity(shaped.len());
-
-    for (index, paragraph) in bidi.paragraphs.iter().enumerate() {
-        if index > 0 {
-            visual.push('\n');
-        }
-        visual.push_str(&bidi.reorder_line(paragraph, paragraph.range.clone()));
-    }
-
-    visual
-}
-
-fn is_arabic_char(ch: char) -> bool {
-    matches!(ch as u32,
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF |
-        0xFB50..=0xFDFF | 0xFE70..=0xFEFF
-    )
-}
-
 
 #[derive(Default, NwgUi)]
 pub struct PulseRemoteUi {

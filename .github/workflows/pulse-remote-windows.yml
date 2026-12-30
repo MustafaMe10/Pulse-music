@@ -18,8 +18,8 @@ on:
 
 jobs:
   build:
-    # Use the Windows Server 2022 image for a predictable Windows 10+ MSVC toolchain.
-    runs-on: windows-2022
+    # Use GitHub's latest hosted Windows image.
+    runs-on: windows-latest
     defaults:
       run:
         working-directory: pulse-remote

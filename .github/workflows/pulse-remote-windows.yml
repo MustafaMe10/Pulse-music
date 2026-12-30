@@ -18,8 +18,8 @@ on:
 
 jobs:
   build:
-    # Use GitHub's latest hosted Windows image.
-    runs-on: windows-latest
+    # Use Ubuntu to verify whether the hosted runner queue is the bottleneck.
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: pulse-remote
@@ -27,10 +27,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Install MinGW cross-linker
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-gnu
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -38,14 +41,14 @@ jobs:
           workspaces: pulse-remote
 
       - name: Check
-        run: cargo check --target x86_64-pc-windows-msvc
+        run: cargo check --target x86_64-pc-windows-gnu
 
       - name: Build release
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --release --target x86_64-pc-windows-gnu
 
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
-          name: pulse-remote-windows-10-x64
-          path: pulse-remote/target/x86_64-pc-windows-msvc/release/pulse-remote.exe
+          name: pulse-remote-windows-x64-gnu
+          path: pulse-remote/target/x86_64-pc-windows-gnu/release/pulse-remote.exe
           if-no-files-found: error

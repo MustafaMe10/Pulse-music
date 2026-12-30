@@ -489,19 +489,15 @@ fn is_arabic_char(ch: char) -> bool {
 impl eframe::App for PulseRemoteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(egui::Visuals::dark());
-        let mut disconnected = false;
-        if let Some(rx) = &self.poll_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(PollMessage::Update(update)) => self.apply_playback_state(&update),
-                    Ok(PollMessage::Disconnected) => { disconnected = true; break; }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { disconnected = true; break; }
-                }
+        // The channel is bounded to one item, so process at most one snapshot per frame.
+        // This avoids both a temporary Vec allocation and borrowing the receiver while mutating self.
+        let poll_message = self.poll_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        match poll_message {
+            Some(PollMessage::Update(update)) => self.apply_playback_state(&update),
+            Some(PollMessage::Disconnected) => {
+                self.disconnect("Disconnected: VLC Remote Access is no longer reachable.");
             }
-        }
-        if disconnected {
-            self.disconnect("Disconnected: VLC Remote Access is no longer reachable.");
+            None => {}
         }
         if self.now_playing {
             if let Some(last) = self.last_tick {

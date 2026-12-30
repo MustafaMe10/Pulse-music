@@ -1,5 +1,10 @@
 name: Pulse Remote (Windows)
 
+# Keep only the newest build for this branch; discard stale queued runs.
+concurrency:
+  group: pulse-remote-windows-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     paths:

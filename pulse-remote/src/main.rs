@@ -707,9 +707,10 @@ impl PulseRemoteUi {
         if let Some(index) = self.devices.selection() {
             let mut state = self.state.borrow_mut();
             if let Some(device) = state.candidates.get(index) {
+                let address = format!("https://{}:{}", device.address, device.port);
                 state.selected = Some(index);
-                state.manual_address = format!("https://{}:{}", device.address, device.port);
-                self.address.set_text(&state.manual_address);
+                state.manual_address = address.clone();
+                self.address.set_text(&address);
             }
         }
     }

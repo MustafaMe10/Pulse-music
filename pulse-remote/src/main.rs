@@ -328,7 +328,17 @@ impl PulseRemoteApp {
         if let Some(messages) = value.as_array() {
             for message in messages {
                 if message.get("type").and_then(Value::as_str) == Some("now-playing") {
-                    self.now_title = message.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let title = message.get("title").and_then(Value::as_str).unwrap_or("");
+                    let id = message.get("id").and_then(Value::as_i64);
+
+                    // VLC may report an empty now-playing entry when the current
+                    // media session ends. Do not leave the previous track stuck.
+                    if title.trim().is_empty() && id.is_none() {
+                        self.clear_current_track();
+                        continue;
+                    }
+
+                    self.now_title = title.to_owned();
                     self.now_artist = message.get("artist").and_then(Value::as_str).unwrap_or("").to_owned();
                     self.now_playing = message.get("playing").and_then(Value::as_bool).unwrap_or(false);
                     // VLC's NowPlaying JSON uses "progress" and "duration"
@@ -336,11 +346,21 @@ impl PulseRemoteApp {
                     // the phone's active media session.
                     self.position_ms = message.get("progress").and_then(Value::as_i64).unwrap_or(self.position_ms);
                     self.duration_ms = message.get("duration").and_then(Value::as_i64).unwrap_or(self.duration_ms);
-                    self.current_id = message.get("id").and_then(Value::as_i64);
+                    self.current_id = id;
                     self.last_tick = Some(Instant::now());
                 }
             }
         }
+    }
+
+    fn clear_current_track(&mut self) {
+        self.now_title.clear();
+        self.now_artist.clear();
+        self.now_playing = false;
+        self.position_ms = 0;
+        self.duration_ms = 0;
+        self.current_id = None;
+        self.last_tick = None;
     }
 
     fn start_playback_polling(&mut self) {
@@ -505,6 +525,11 @@ impl eframe::App for PulseRemoteApp {
                 if elapsed > 0 {
                     self.position_ms = (self.position_ms + elapsed).min(if self.duration_ms > 0 { self.duration_ms } else { i64::MAX });
                     self.last_tick = Some(Instant::now());
+                    // If VLC does not send an explicit empty now-playing event,
+                    // finish locally once the reported track duration is reached.
+                    if self.duration_ms > 0 && self.position_ms >= self.duration_ms {
+                        self.clear_current_track();
+                    }
                 }
             } else { self.last_tick = Some(Instant::now()); }
         } else { self.last_tick = None; }
@@ -580,12 +605,14 @@ impl eframe::App for PulseRemoteApp {
                         if ui.button("Refresh").clicked() { self.refresh_now_playing(); }
                     });
                 });
-                ui.horizontal(|ui| {
-                    if ui.button("⏪ 5 sec").clicked() { self.seek_by(-5000); }
-                    if ui.button(if self.now_playing { "⏸ Pause" } else { "▶ Play" }).clicked() { self.toggle_play_pause(); }
-                    if ui.button("5 sec ⏩").clicked() { self.seek_by(5000); }
-                    ui.label(format!("{} / {}", format_time(self.position_ms), format_time(self.duration_ms)));
-                });
+                if self.current_id.is_some() && !self.now_title.is_empty() {
+                    ui.horizontal(|ui| {
+                        if ui.button("⏪ 5 sec").clicked() { self.seek_by(-5000); }
+                        if ui.button(if self.now_playing { "⏸ Pause" } else { "▶ Play" }).clicked() { self.toggle_play_pause(); }
+                        if ui.button("5 sec ⏩").clicked() { self.seek_by(5000); }
+                        ui.label(format!("{} / {}", format_time(self.position_ms), format_time(self.duration_ms)));
+                    });
+                }
                 ui.add_space(10.0);
                 ui.separator();
                 ui.heading("Music Library");

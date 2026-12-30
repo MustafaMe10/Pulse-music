@@ -18,7 +18,8 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # Use the Windows Server 2022 image for a predictable Windows 10+ MSVC toolchain.
+    runs-on: windows-2022
     defaults:
       run:
         working-directory: pulse-remote
@@ -28,6 +29,8 @@ jobs:
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -35,14 +38,14 @@ jobs:
           workspaces: pulse-remote
 
       - name: Check
-        run: cargo check
+        run: cargo check --target x86_64-pc-windows-msvc
 
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
-          name: pulse-remote-windows-x64
-          path: pulse-remote/target/release/pulse-remote.exe
+          name: pulse-remote-windows-10-x64
+          path: pulse-remote/target/x86_64-pc-windows-msvc/release/pulse-remote.exe
           if-no-files-found: error

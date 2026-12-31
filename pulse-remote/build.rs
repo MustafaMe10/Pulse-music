@@ -6,6 +6,12 @@ fn main() {
         // Activate the v6 Common Controls side-by-side assembly used by NWG.
         resource.set_manifest(r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity
+    type="win32"
+    name="Pulse.Remote"
+    version="1.0.0.0"
+    processorArchitecture="*"
+  />
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

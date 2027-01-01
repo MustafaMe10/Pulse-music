@@ -505,7 +505,7 @@ fn format_time(ms: i64) -> String {
 
 #[derive(Default, NwgUi)]
 pub struct PulseRemoteUi {
-    #[nwg_control(size: (1000, 760), title: "Pulse Remote", flags: "WINDOW|VISIBLE")]
+    #[nwg_control(size: (1000, 760), title: "Pulse Remote", flags: "WINDOW|VISIBLE|MINIMIZE_BOX|MAXIMIZE_BOX")]
     #[nwg_events(OnInit: [PulseRemoteUi::initialize], OnWindowClose: [nwg::stop_thread_dispatch()])]
     window: nwg::Window,
 
